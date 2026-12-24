@@ -136,6 +136,7 @@ class ProjectionService : Service() {
         sessionInfo = sessionInfo?.settled()
     }
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
     private var wirelessJob: Job? = null
     /** onDestroy ran: a session closing late must not touch this instance any more. */
     private var destroyed = false
@@ -1056,14 +1057,28 @@ class ProjectionService : Service() {
     }
 
     private fun acquireWakeLock() {
-        if (wakeLock?.isHeld == true) return
-        wakeLock = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "aare:projection").apply {
-            setReferenceCounted(false)
-            acquire(12 * 60 * 60 * 1000L)
+        if (wakeLock?.isHeld != true) {
+            wakeLock = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "aare:projection").apply {
+                setReferenceCounted(false)
+                acquire(12 * 60 * 60 * 1000L)
+            }
         }
+        // Keep Wi-Fi out of power-save on Android 9 (Samsung S8) during wireless projection.
+        runCatching {
+            if (wifiLock?.isHeld != true) {
+                val wm = applicationContext.getSystemService(WifiManager::class.java)
+                @Suppress("DEPRECATION")
+                wifiLock = wm?.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "aare:wifi")?.apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+                if (wifiLock?.isHeld == true) log("wireless: WifiLock (FULL_HIGH_PERF) acquired")
+            }
+        }.onFailure { log("wireless: WifiLock failed: ${it.message}") }
     }
 
     private fun releaseWakeLock() {
+        runCatching { wifiLock?.takeIf { it.isHeld }?.release() }
         wakeLock?.takeIf { it.isHeld }?.release()
     }
 
