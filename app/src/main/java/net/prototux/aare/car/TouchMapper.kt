@@ -11,33 +11,13 @@ import kotlin.math.abs
 /**
  * Turns the head unit's touch reports into Android [MotionEvent]s in projection coordinates.
  *
- * The head unit reports touches in some source resolution covering the visible part of the video
- * (the frame minus its margins, see [ProjectionLayout]); this scales and offsets them into the full
- * frame. The source resolution is worked out from the declared touch panel and the visible area so
- * every real case maps correctly:
- *
- *  - a 0x0 or nonpositive declared panel (e.g. the Hyundai GEN5, #89): the visible area, per axis;
- *  - a panel strictly larger than the visible area on both axes AND sharing its aspect ratio: the
- *    head unit really reports visible-area pixels, not panel pixels (e.g. Ford SYNC 4, #74), so map
- *    1:1 + margin — scaling by the declared panel would land every tap short of the far edge;
- *  - otherwise the declared panel, scaled into the visible area — correct whether the panel is
- *    smaller than the display (upscale) or larger (downscale);
- *  - plus a runtime guard: a coordinate past the declared panel proves the panel is too small, so
- *    that axis falls back to the visible area.
- *
- * The head unit's touches belong to its own screen, not to the stream AARE chose: with a lower
- * resolution picked (a setting or a vehicles.json cap), a panel the size of the car's screen is
- * larger than the stream's visible area, and must not be taken for visible-area pixels (#269:
- * every tap landed 1.5x off at 720p on a 1080p unit). So that check uses [nativeWidth] x
- * [nativeHeight], the visible area of the car's largest resolution; the same as the stream's when
- * nothing lowered it.
- *
- * Reports that would spoil a gesture (a garbage position with the lift, a first finger reported as
- * a second one) are put right first, see [TouchGesture].
- *
- * Output is clamped to the visible area so a stray report never dispatches off the surface.
- *
- * A [calibration] the user measured for this head unit replaces all of the above.
+ * Patched for TF790 / aftermarket panels:
+ *  - [preferDeclaredPanel]: forces scaling by declared touchWidth x touchHeight when a head unit
+ *    reports raw panel pixels that happen to share an aspect ratio with the car's visible area.
+ *  - observe() latches to maxOf(natW, visW) / maxOf(natH, visH) instead of crushing coordinates
+ *    to a lower-resolution stream's visible size.
+ *  - [onDiagnostic]: optional callback (null in JVM unit tests) logging mapping setup and the
+ *    first 8 touch samples so offset mismatches can be read directly from DiagLog.
  */
 class TouchMapper(
     touchWidth: Int,
@@ -46,6 +26,8 @@ class TouchMapper(
     nativeWidth: Int = layout.visibleWidth,
     nativeHeight: Int = layout.visibleHeight,
     private val calibration: TouchCalibration? = null,
+    private val preferDeclaredPanel: Boolean = false,
+    private val onDiagnostic: ((String) -> Unit)? = null,
 ) {
     private val visW = layout.visibleWidth.coerceAtLeast(1)
     private val visH = layout.visibleHeight.coerceAtLeast(1)
@@ -55,15 +37,17 @@ class TouchMapper(
     private val declY = touchHeight
 
     /** The declared panel is larger than, but the same shape as, the car's visible area: visible-area pixels. */
-    private val visiblePixels = touchWidth > natW && touchHeight > natH &&
+    private val visiblePixels = !preferDeclaredPanel &&
+        touchWidth > natW && touchHeight > natH &&
         aspectClose(touchWidth, touchHeight, natW, natH)
 
-    // The source extent each axis's coordinates are expressed in; may latch to the visible area.
+    // The source extent each axis's coordinates are expressed in; may latch upward on out-of-range input.
     private var srcX = if (visiblePixels) natW else if (touchWidth > 0) touchWidth else visW
     private var srcY = if (visiblePixels) natH else if (touchHeight > 0) touchHeight else visH
 
     private var downTime = 0L
     private val gesture = TouchGesture()
+    private var diagSamples = 0
 
     /** The farthest raw position to believe, per axis: well past every size the head unit may count in. */
     private val maxX = 2 * maxOf(declX, natW)
@@ -73,10 +57,25 @@ class TouchMapper(
     val panelWidth get() = srcX
     val panelHeight get() = srcY
 
-    /** A coordinate past the declared panel means the panel is too small: fall back to the visible area. */
+    init {
+        onDiagnostic?.invoke(
+            "touch map: decl=${declX}x${declY}, nat=${natW}x${natH}, vis=${visW}x${visH}, " +
+                "frame=${layout.width}x${layout.height}, margin=(${layout.marginLeft},${layout.marginTop},${layout.marginRight},${layout.marginBottom}), " +
+                "visiblePixels=$visiblePixels, preferDeclared=$preferDeclaredPanel, src=${srcX}x${srcY}, " +
+                "calibrated=${calibration != null}"
+        )
+    }
+
+    /** A coordinate past the declared panel means the panel is too small: fall back to the largest visible width/height. */
     internal fun observe(x: Int, y: Int) {
-        if (declX > 0 && srcX == declX && x > declX) srcX = visW
-        if (declY > 0 && srcY == declY && y > declY) srcY = visH
+        if (declX > 0 && srcX == declX && x > declX) {
+            srcX = maxOf(natW, visW)
+            onDiagnostic?.invoke("touch latch: raw x=$x > declX=$declX -> srcX=$srcX (visW=$visW, natW=$natW)")
+        }
+        if (declY > 0 && srcY == declY && y > declY) {
+            srcY = maxOf(natH, visH)
+            onDiagnostic?.invoke("touch latch: raw y=$y > declY=$declY -> srcY=$srcY (visH=$visH, natH=$natH)")
+        }
     }
 
     internal fun mapX(x: Int): Float = clampX(x * (visW.toFloat() / srcX) + layout.marginLeft)
@@ -130,6 +129,14 @@ class TouchMapper(
                 pressure = 1f
                 size = 1f
             }
+        }
+        if (onDiagnostic != null && diagSamples < 8 && (action == PointerAction.ACTION_DOWN || action == PointerAction.ACTION_UP)) {
+            diagSamples++
+            val p0 = positions[0]
+            val c0 = coords[0]
+            onDiagnostic.invoke(
+                "touch #${diagSamples} ${action.name}: raw=(${p0.first},${p0.second}) -> mapped=(${c0.x.toInt()},${c0.y.toInt()}) src=${srcX}x${srcY}"
+            )
         }
         return MotionEvent.obtain(downTime, now, motion, n, props, coords, 0, 0, 1f, 1f, 0, 0,
             InputDevice.SOURCE_TOUCHSCREEN, 0)
