@@ -30,8 +30,11 @@ class PhoneLocationFeed(context: Context) {
         warn = { message, cause -> Log.w(TAG, message, cause) },
     )
 
-    /** A new car fix (any thread). */
-    fun push(car: Location) = feed.push(car)
+    /** A new car fix (any thread). Ignores invalid (0, 0) Null Island fixes. */
+    fun push(car: Location) {
+        if (car.latitude == 0.0 && car.longitude == 0.0) return
+        feed.push(car)
+    }
 
     fun stop() = feed.stop()
 
@@ -83,7 +86,7 @@ private class LocationManagerProviders(private val service: LocationManager?) : 
     override fun setLocation(provider: String, fix: Location) {
         val l = Location(fix).apply {
             this.provider = provider
-            if (!hasAccuracy()) accuracy = 5f
+            if (!hasAccuracy()) accuracy = 50f
             time = System.currentTimeMillis()
             elapsedRealtimeNanos = SystemClock.elapsedRealtimeNanos()
         }
