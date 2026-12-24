@@ -60,6 +60,8 @@ class VideoEncoder(
      * phone has no software encoder or it fails to start, the default encoder is used.
      */
     private val softwareH264: Boolean = false,
+    /** Keyframe interval in seconds (3-4 recommended over wireless to avoid decoder bursts). */
+    private val iFrameIntervalSec: Int = 2,
     private val sink: Sink,
 ) {
     interface Sink {
@@ -113,7 +115,7 @@ class VideoEncoder(
             setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
             // Long GOP: the transport is reliable, and we ask for key frames when they're needed.
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, iFrameIntervalSec)
             kind.profile?.let { int(MediaFormat.KEY_PROFILE, it) }
             kind.levelFor(width, height, fps)?.let { int(MediaFormat.KEY_LEVEL, it) }
             int(MediaFormat.KEY_BITRATE_MODE, bitrateMode)
@@ -121,7 +123,7 @@ class VideoEncoder(
             if (MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER !in dropped) setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 1_000_000L / 5)
             int(MediaFormat.KEY_PRIORITY, 0) // realtime
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) int(MediaFormat.KEY_LATENCY, 1)
-            int(MediaFormat.KEY_MAX_B_FRAMES, 0)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) int(MediaFormat.KEY_MAX_B_FRAMES, 0)
             // SPS/PPS before every key frame, so a head unit that resets its decoder can resync.
             if (!headersOnce) int(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
         }
@@ -172,7 +174,8 @@ class VideoEncoder(
             c.start()
             inputSurface = surface
             codec = c
-            net.prototux.aare.SessionAapLog.i("video encoder ${c.name} ${width}x$height@$fps ${bitrate / 1000} kb/s")
+            val modeLabel = if (bitrateMode == MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR) "CBR" else "VBR"
+            net.prototux.aare.SessionAapLog.i("video encoder ${c.name} ${width}x$height@$fps ${bitrate / 1000} kb/s ($modeLabel, gop=${iFrameIntervalSec}s)")
         } catch (e: Throwable) {
             surface?.let { runCatching { it.release() } }
             c?.let { runCatching { it.release() } }
@@ -218,11 +221,16 @@ class VideoEncoder(
     fun stop() {
         val c = codec ?: return
         codec = null
+        val t = thread
+        thread = null
         runCatching { c.stop() }
+        t?.quitSafely()
+        if (t != null && Thread.currentThread() !== t) {
+            runCatching { t.join(250) }
+        }
         runCatching { c.release() }
         runCatching { inputSurface.release() }
-        thread?.quitSafely()
-        thread = null
+        synchronized(pool) { pool.clear() }
     }
 
     private inner class Callback : MediaCodec.Callback() {
@@ -290,17 +298,25 @@ class VideoEncoder(
          */
         private fun bootClockOffsetUs() = SystemClock.elapsedRealtimeNanos() / 1_000 - System.nanoTime() / 1_000
 
-        fun defaultBitrate(w: Int, h: Int, fps: Int): Int {
-            // ~0.12 bits per pixel per frame: crisp UI text without saturating USB 2 / Wi-Fi,
-            // capped at the bitrates head units are specified for (more makes some decoders stall).
-            val bpp = 0.12
+        fun defaultBitrate(w: Int, h: Int, fps: Int, wireless: Boolean = false): Int {
+            // Lower bitrate on wireless links so map-pan frames do not choke aftermarket Wi-Fi/decoders.
+            val bpp = if (wireless) 0.075 else 0.12
             val short = minOf(w, h)
-            val max = when {
-                short <= 480 -> 4_000_000
-                short <= 720 -> 6_000_000
-                else -> 8_000_000
+            val max = if (wireless) {
+                when {
+                    short <= 480 -> 2_200_000
+                    short <= 720 -> 3_000_000
+                    else -> 4_500_000
+                }
+            } else {
+                when {
+                    short <= 480 -> 4_000_000
+                    short <= 720 -> 6_000_000
+                    else -> 8_000_000
+                }
             }
-            return (w * h * fps * bpp).toInt().coerceIn(2_000_000, max)
+            val min = if (wireless) 1_200_000 else 2_000_000
+            return (w * h * fps * bpp).toInt().coerceIn(min, max)
         }
 
         /**
