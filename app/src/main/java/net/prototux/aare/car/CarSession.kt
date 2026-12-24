@@ -684,8 +684,10 @@ class CarSession(
     private fun videoListener(rightHandDrive: Boolean) = object : VideoChannel.Listener {
         override fun chooseConfiguration(configs: List<VideoConfiguration>, preferred: List<Int>): Int {
             offeredVideo = configs
+            // Prefer 30 fps over wireless unless explicitly overridden in vehicles.json to avoid decoder lag.
+            val allow60 = vehicleOverride?.prefer60fps ?: (settings.prefer60fps && !wireless)
             return chooseVideo(configs, preferred, vehicleOverride?.maxHeight ?: settings.maxVideoHeight,
-                vehicleOverride?.prefer60fps ?: settings.prefer60fps, videoType(videoCodec), vehicleOverride?.videoResolutions)
+                allow60, videoType(videoCodec), vehicleOverride?.videoResolutions)
         }
 
         override fun onVideoStart(index: Int, config: VideoConfiguration) {
@@ -821,7 +823,8 @@ class CarSession(
         val inputCh = touchSize
         val native = offeredVideo.map(::visibleSize).maxByOrNull { it.first.toLong() * it.second }
         touch = TouchMapper(inputCh?.first ?: 0, inputCh?.second ?: 0, layout,
-            native?.first ?: layout.visibleWidth, native?.second ?: layout.visibleHeight, calibration = touchCalibration)
+            native?.first ?: layout.visibleWidth, native?.second ?: layout.visibleHeight,
+            calibration = touchCalibration, onDiagnostic = { DiagLog.add(it) })
         // The calibration tool works on the frame with the car's own area (a run in progress ends).
         videoConfig?.let { c -> calibration.onProjection(CalibrationController.Projection(layout.width, layout.height, carLayoutOf(c, layout.width, layout.height), touchCalibration)) }
     }
@@ -875,14 +878,18 @@ class CarSession(
         touchCalibration?.let { DiagLog.add("calibration: using the one saved for ${calibrationCarName}: ${it.describe()}") }
 
         val ch = video ?: return
+        val targetBitrate = VideoEncoder.defaultBitrate(w, h, fps, wireless = wireless)
+        val useCbr = wireless || settings.constantBitrateVideo
+        val iFrameSec = if (wireless) 3 else 2
         // lateinit: the sink below needs to know whether its encoder is still the current one.
         lateinit var enc: VideoEncoder
-        enc = VideoEncoder(w, h, fps, kind = videoCodec, constantBitrate = settings.constantBitrateVideo,
+        enc = VideoEncoder(w, h, fps, kind = videoCodec, bitrate = targetBitrate, constantBitrate = useCbr,
             headersOnce = vehicleOverride?.videoHeadersOnce == true,
-            softwareH264 = settings.forceH264 && settings.softwareH264Encoder, sink = object : VideoEncoder.Sink {
+            softwareH264 = settings.forceH264 && settings.softwareH264Encoder,
+            iFrameIntervalSec = iFrameSec, sink = object : VideoEncoder.Sink {
             private var frames = 0
             // Per stream: a restart (new config, encoder error) starts again from the full bitrate.
-            private val abr = BitrateController(VideoEncoder.defaultBitrate(w, h, fps)) { encoder?.setBitrate(it) }
+            private val abr = BitrateController(targetBitrate) { encoder?.setBitrate(it) }
             override fun onCodecConfig(data: ByteArray, offset: Int, length: Int) {
                 // The stream's profile, level and size (SPS, PPS): what a car's decoder may refuse.
                 net.prototux.aare.SessionAapLog.i("video codec config, $length bytes: " + hex(data, offset, minOf(length, 64)))
@@ -1288,6 +1295,8 @@ class CarSession(
     /** The car's GPS as the phone's location, so apps don't mix two positions. */
     private val locationFeed = PhoneLocationFeed(context)
     @Volatile private var firstFixLogged = false
+    @Volatile private var gpsFixCount = 0
+    @Volatile private var lastGpsFixMs = 0L
 
     /** The phone's location on when connected and off afterwards, each if chosen. */
     private val locationSwitch = PhoneLocationSwitch(context)
@@ -1311,7 +1320,16 @@ class CarSession(
             runtime.carLocationShared = shared
             var location = sharingChanged
             var compass = false
-            batch.locationDataList.lastOrNull()?.let { l ->
+            batch.locationDataList.lastOrNull()?.takeIf { it.latitudeE7 != 0 || it.longitudeE7 != 0 }?.let { l ->
+                val nowMs = SystemClock.elapsedRealtime()
+                val gapMs = if (lastGpsFixMs == 0L) 0L else nowMs - lastGpsFixMs
+                lastGpsFixMs = nowMs
+                val fixNum = ++gpsFixCount
+                if (fixNum <= 3 || fixNum % 30 == 0) {
+                    val acc = if (l.hasAccuracyE3()) "${l.accuracyE3 / 1e3f}m" else "none"
+                    val spd = if (l.hasSpeedE3()) "${l.speedE3 / 1e3f}m/s" else "none"
+                    DiagLog.add("car gps #$fixNum: gap=${gapMs}ms acc=$acc speed=$spd shared=$shared")
+                }
                 runtime.carLocation = Location("car").apply {
                     latitude = l.latitudeE7 / 1e7
                     longitude = l.longitudeE7 / 1e7
