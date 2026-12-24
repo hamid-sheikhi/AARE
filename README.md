@@ -333,3 +333,5 @@ The Retro theme's clock uses the DSEG7 Classic font by keshikan (SIL Open Font L
 
 Not affiliated with or endorsed by Google or Apple. Android Auto is a trademark of Google LLC;
 CarPlay is a trademark of Apple Inc.
+
+
