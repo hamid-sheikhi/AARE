@@ -758,7 +758,9 @@ class CarSession(
                 val updated = (videoConfig ?: return@post).toBuilder().setUiConfig(config).build()
                 videoConfig = updated
                 val (w, h) = resolution(updated.codecResolution)
-                Log.i(TAG, "UI config update from the head unit:" + layoutOf(updated, w, h).describe())
+                val uiLine = "UI config update from the head unit:" + layoutOf(updated, w, h).describe()
+                Log.i(TAG, uiLine)
+                DiagLog.add(uiLine)
                 // Not projecting: the next start lays out with it.
                 relayOut(updated, rightHandDrive)
                 applied()
@@ -879,6 +881,7 @@ class CarSession(
         videoFormat = "${w}x$h@$fps ${dpi}dpi" + (if (aspect != 1f) " pixel aspect $aspect" else "")
         videoDescription = videoFormat + layout.describe()
         net.prototux.aare.SessionAapLog.i("projection $videoDescription")
+        DiagLog.add("projection $videoDescription, pixelAspect=$aspect, dp=${runtime.screenWidthDp}x${runtime.screenHeightDp}")
         touchCalibration?.let { DiagLog.add("calibration: using the one saved for ${calibrationCarName}: ${it.describe()}") }
 
         val ch = video ?: return
