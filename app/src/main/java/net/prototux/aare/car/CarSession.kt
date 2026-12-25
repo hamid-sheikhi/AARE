@@ -822,9 +822,13 @@ class CarSession(
         // the source resolution, including 0x0, visible-pixel and under-declared panels.
         val inputCh = touchSize
         val native = offeredVideo.map(::visibleSize).maxByOrNull { it.first.toLong() * it.second }
+        val zlinkVisibleTouch = headUnit?.headUnitMake.equals("ZJ", ignoreCase = true) &&
+            headUnit?.headUnitModel.equals("zlink5", ignoreCase = true) &&
+            layout.visibleHeight < layout.height &&
+            touchCalibration == null
         touch = TouchMapper(inputCh?.first ?: 0, inputCh?.second ?: 0, layout,
             native?.first ?: layout.visibleWidth, native?.second ?: layout.visibleHeight,
-            calibration = touchCalibration, onDiagnostic = { DiagLog.add(it) })
+            calibration = touchCalibration, mapVisibleArea = zlinkVisibleTouch, onDiagnostic = { DiagLog.add(it) })
         // The calibration tool works on the frame with the car's own area (a run in progress ends).
         videoConfig?.let { c -> calibration.onProjection(CalibrationController.Projection(layout.width, layout.height, carLayoutOf(c, layout.width, layout.height), touchCalibration)) }
     }
