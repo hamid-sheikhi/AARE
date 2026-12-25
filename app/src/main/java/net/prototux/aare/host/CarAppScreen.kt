@@ -2,6 +2,7 @@ package net.prototux.aare.host
 
 import android.graphics.Bitmap
 import android.graphics.Rect
+import android.os.SystemClock
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.car.app.model.Alert
@@ -16,6 +17,7 @@ import androidx.car.app.navigation.model.PlaceListNavigationTemplate
 import androidx.car.app.navigation.model.RoutePreviewNavigationTemplate
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -27,12 +29,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.focusGroup
-import android.os.SystemClock
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -43,13 +42,13 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.asImageBitmap
@@ -58,10 +57,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import kotlinx.coroutines.delay
+import net.prototux.aare.DiagLog
 import net.prototux.aare.R
-import net.prototux.aare.ui.car.CarFocusVisibility
-import net.prototux.aare.ui.car.LocalInSplitPane
-import net.prototux.aare.ui.theme.OverMap
 import net.prototux.aare.host.templates.ActionLook
 import net.prototux.aare.host.templates.ActionView
 import net.prototux.aare.host.templates.CarIconView
@@ -69,14 +66,24 @@ import net.prototux.aare.host.templates.LocalCompactMap
 import net.prototux.aare.host.templates.LocalTemplateHost
 import net.prototux.aare.host.templates.RenderTemplate
 import net.prototux.aare.host.templates.TemplateHost
+import net.prototux.aare.ui.car.CarFocusVisibility
 import net.prototux.aare.ui.car.LocalCardOutline
 import net.prototux.aare.ui.car.carClickable
+import net.prototux.aare.ui.theme.OverMap
 
 /**
  * One hosted car app on the car screen: its current template, its alerts, and loading/error
  * states. [compact] is the dashboard card version (a navigation app's map and next turn): no
  * buttons or panels over the map, so the app gets the whole card as its visible area, and a
  * tap calls [onOpen] (the app full screen) instead of going to the map.
+ *
+ * Patched for Neshan + TF790 dashboard (2-section map + music mode):
+ *  - Always keys the map SurfaceView by its actual pixel size (constraints.maxWidth x maxHeight),
+ *    not only when LocalInSplitPane is true, so switching between fullscreen (1280x480) and the
+ *    narrower dashboard map card gives Neshan a fresh Surface at the exact card dimensions.
+ *  - Calls holder.setFixedSize(w, h) so Android 9 SurfaceFlinger never squashes a stale wider
+ *    buffer horizontally into the dashboard card.
+ *  - Logs surface size changes to DiagLog for verification.
  */
 @Composable
 fun CarAppScreen(conn: CarAppConnection, runtime: CarRuntime, modifier: Modifier = Modifier, compact: Boolean = false, onOpen: (() -> Unit)? = null) {
@@ -253,16 +260,21 @@ private class ConnectionTemplateHost(val conn: CarAppConnection, val runtime: Ca
 
     @Composable
     override fun MapSurface(modifier: Modifier) {
-        // A new surface for a new size (a pane resized, or back to full screen): an app given its
-        // old surface at another size may crash or keep drawing at the old one. Each surface has
-        // its own owner, so the old one going away can't take the new one with it.
-        // Only in a split pane: elsewhere the app is told of a new size on the same surface.
-        if (!LocalInSplitPane.current) SizedMapSurface(modifier)
-        else BoxWithConstraints(modifier) { key(constraints.maxWidth, constraints.maxHeight) { SizedMapSurface(Modifier.fillMaxSize()) } }
+        // Always give the map app a fresh Surface when its container pixel size changes
+        // (fullscreen <-> dashboard 2-section card <-> split pane), not only in split panes.
+        // Without this, Neshan can keep rendering a wider fullscreen buffer into the narrower
+        // dashboard card, horizontally squashing the map on Android 9 SurfaceFlinger.
+        BoxWithConstraints(modifier) {
+            val w = constraints.maxWidth
+            val h = constraints.maxHeight
+            if (w > 0 && h > 0) {
+                key(w, h) { SizedMapSurface(Modifier.fillMaxSize(), w, h) }
+            }
+        }
     }
 
     @Composable
-    private fun SizedMapSurface(modifier: Modifier) {
+    private fun SizedMapSurface(modifier: Modifier, expectedW: Int, expectedH: Int) {
         val owner = remember { Any() }
         val dpi = runtime.densityDpi
         AndroidView(
@@ -272,9 +284,11 @@ private class ConnectionTemplateHost(val conn: CarAppConnection, val runtime: Ca
             modifier = modifier.clipToBounds(),
             factory = { ctx ->
                 SurfaceView(ctx).apply {
+                    holder.setFixedSize(expectedW, expectedH)
                     holder.addCallback(object : SurfaceHolder.Callback {
                         override fun surfaceCreated(holder: SurfaceHolder) = Unit
                         override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                            DiagLog.add("car apps: ${conn.info.label} surface ${width}x${height} @${dpi}dpi (box ${expectedW}x${expectedH})")
                             conn.surfaceAvailable(owner, holder.surface, width, height, dpi)
                         }
                         override fun surfaceDestroyed(holder: SurfaceHolder) = conn.surfaceDestroyed(owner)
