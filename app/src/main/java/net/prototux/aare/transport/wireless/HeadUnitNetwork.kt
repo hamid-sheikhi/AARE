@@ -36,6 +36,17 @@ import java.util.concurrent.TimeoutException
  * already got approval for the same SSID *and* BSSID (hence passing the BSSID when known). The
  * request is only accepted from a foreground app (or, on newer versions, a foreground service).
  * On single-radio phones, joining drops the phone's normal Wi-Fi for the session.
+ *
+ * Patched for Android 8/9 (Samsung Galaxy S8 Pie + TF790):
+ *  - Reuses any existing saved WifiConfiguration matching the SSID instead of failing with
+ *    "Android refused to add" (addNetwork() returns -1 when the user already saved the network).
+ *  - Retries addNetwork() without BSSID if Samsung rejects the BSSID-pinned configuration.
+ *  - Never deletes a user-saved WifiConfiguration in release(); only removes configs AARE added.
+ *  - Skips disconnect()/reconnect() if already associated with the target networkId.
+ *  - Requests and holds a TRANSPORT_CELLULAR + NET_CAPABILITY_INTERNET network while connected
+ *    on Android 8/9, and reports the car Wi-Fi as having no internet when unvalidated so Android
+ *    keeps routing internet traffic (e.g. Neshan) over mobile data while AARE's TCP socket stays
+ *    bound to the car's Wi-Fi.
  */
 @SuppressLint("MissingPermission") // checked by WirelessConnector before use
 internal class HeadUnitNetwork(
@@ -62,6 +73,8 @@ internal class HeadUnitNetwork(
     @Volatile var onLost: (() -> Unit)? = null
 
     private var callback: ConnectivityManager.NetworkCallback? = null
+    @Volatile private var cellularCallback: ConnectivityManager.NetworkCallback? = null
+    @Volatile private var reportedNoInternet = false
     @Volatile private var pending: CompletableFuture<JoinResult>? = null
     @Volatile private var released = false
 
@@ -97,6 +110,59 @@ internal class HeadUnitNetwork(
         radioLocks.forEach { (lock, _) -> runCatching { if (lock.isHeld) lock.release() } }
     }
 
+    /**
+     * Android 8/9 lack WifiNetworkSpecifier, so joining a no-internet car Wi-Fi can cause the OS
+     * to drop cellular data or send all apps (e.g. Neshan) into the dead Wi-Fi. Holding a cellular
+     * internet request keeps the mobile radio alive, and reporting the car Wi-Fi unvalidated lets
+     * Android keep cellular as the default route while AARE's socket stays bound to [wifiNet].
+     */
+    @Synchronized
+    private fun keepCellularAlive(wifiNet: Network?) {
+        if (released || Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q || cellularCallback != null) return
+        val request = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .build()
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(cellNet: Network) {
+                if (released) return
+                val targetWifi = wifiNet ?: network
+                val wifiValidated = targetWifi?.let {
+                    connectivity.getNetworkCapabilities(it)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                } ?: false
+                log.i("wireless: Android 8/9 cellular internet active ($cellNet); car Wi-Fi validated=$wifiValidated")
+                if (targetWifi != null && !wifiValidated && !reportedNoInternet) {
+                    reportedNoInternet = true
+                    runCatching { connectivity.reportNetworkConnectivity(targetWifi, false) }
+                        .onSuccess { log.i("wireless: reported car Wi-Fi has no internet (preferring mobile data for apps)") }
+                        .onFailure { e -> log.w("wireless: reportNetworkConnectivity failed: ${e.message}") }
+                }
+            }
+
+            override fun onUnavailable() {
+                log.w("wireless: Android 8/9 cellular internet unavailable")
+            }
+
+            override fun onLost(cellNet: Network) {
+                log.w("wireless: Android 8/9 cellular internet lost ($cellNet)")
+            }
+        }
+        runCatching {
+            connectivity.requestNetwork(request, cb)
+            cellularCallback = cb
+            log.i("wireless: Android 8/9 cellular keep-alive requested")
+        }.onFailure { e ->
+            log.w("wireless: cellular keep-alive refused: ${e.message}")
+        }
+    }
+
+    @Synchronized
+    private fun releaseCellular() {
+        cellularCallback?.let { runCatching { connectivity.unregisterNetworkCallback(it) } }
+        cellularCallback = null
+        reportedNoInternet = false
+    }
+
     /** Blocks until the phone has an IPv4 address on the head unit's network, or fails. */
     fun join(credentials: WifiCredentials): JoinResult {
         if (released) return JoinResult.Failed(WppStatus.WIFI_NETWORK_UNAVAILABLE, "cancelled")
@@ -127,12 +193,12 @@ internal class HeadUnitNetwork(
             override fun onAvailable(n: Network) {
                 log.i("wireless: the car's Wi-Fi available as $n")
                 network = n
-                connectivity.getLinkProperties(n)?.let { if (ipv4(it) != null) result.complete(joined(it)) }
+                connectivity.getLinkProperties(n)?.let { if (ipv4(it) != null) result.complete(joined(it, n)) }
             }
 
             // onAvailable can come before DHCP results are visible; wait for an IPv4 address.
             override fun onLinkPropertiesChanged(n: Network, lp: LinkProperties) {
-                if (n == network && ipv4(lp) != null) result.complete(joined(lp))
+                if (n == network && ipv4(lp) != null) result.complete(joined(lp, n))
             }
 
             // Not found within the timeout, or the user declined the dialog.
@@ -175,46 +241,78 @@ internal class HeadUnitNetwork(
     fun release() {
         released = true
         letRadioGo()
+        releaseCellular()
         pending?.complete(JoinResult.Failed(WppStatus.WIFI_NETWORK_UNAVAILABLE, "cancelled"))
         callback?.let { runCatching { connectivity.unregisterNetworkCallback(it) } }
         callback = null
         network = null
-        // Android 8/9: forget the network AARE added for this session.
-        legacyNetworkId?.let { id -> @Suppress("DEPRECATION") runCatching { wifi?.removeNetwork(id) } }
+        // Android 8/9: only forget the network if AARE added it (never delete a user-saved network).
+        if (legacyNetworkCreatedByUs) {
+            legacyNetworkId?.let { id -> @Suppress("DEPRECATION") runCatching { wifi?.removeNetwork(id) } }
+        }
         legacyNetworkId = null
+        legacyNetworkCreatedByUs = false
     }
 
-    /** The Wi-Fi configuration added by [joinLegacy], removed again by [release]. */
+    /** The Wi-Fi configuration used by [joinLegacy]; removed by [release] only if created by AARE. */
     @Volatile private var legacyNetworkId: Int? = null
+    @Volatile private var legacyNetworkCreatedByUs = false
 
     /**
-     * Android 8 and 9 have no network specifier: add the head unit's network as an app-added Wi-Fi
-     * configuration, connect to it, and wait for an IPv4 address on it.
+     * Android 8 and 9 have no network specifier: reuse a saved network matching [c.ssid] if one
+     * exists, or add a new Wi-Fi configuration, connect to it, and wait for an IPv4 address.
      */
     @Suppress("DEPRECATION")
     @SuppressLint("MissingPermission") // CHANGE_WIFI_STATE is a normal permission; SSIDs need location, asked at setup
     private fun joinLegacy(c: WifiCredentials): JoinResult {
         val wm = wifi ?: return JoinResult.Failed(WppStatus.WIFI_NETWORK_UNAVAILABLE, "no Wi-Fi on this phone")
-        val conf = android.net.wifi.WifiConfiguration().apply {
-            SSID = "\"${c.ssid}\""
-            if (matchBssid && c.bssid != null) BSSID = c.bssid
-            when (c.security) {
-                WifiSecurity.OPEN -> allowedKeyManagement.set(android.net.wifi.WifiConfiguration.KeyMgmt.NONE)
-                // A transition-mode (WPA2/WPA3) access point accepts a WPA2 PSK.
-                WifiSecurity.WPA2_PERSONAL, WifiSecurity.WPA2_WPA3_PERSONAL -> {
-                    allowedKeyManagement.set(android.net.wifi.WifiConfiguration.KeyMgmt.WPA_PSK)
-                    preSharedKey = "\"${c.password}\""
-                }
-                WifiSecurity.WPA3_PERSONAL ->
-                    return JoinResult.Failed(WppStatus.WIFI_INCORRECT_CREDENTIALS, "WPA3-only networks need Android 10 or newer")
-                WifiSecurity.UNSUPPORTED ->
-                    return JoinResult.Failed(WppStatus.WIFI_INCORRECT_CREDENTIALS, "security mode ${c.securityMode} is not supported")
-            }
+        if (c.security == WifiSecurity.WPA3_PERSONAL) {
+            return JoinResult.Failed(WppStatus.WIFI_INCORRECT_CREDENTIALS, "WPA3-only networks need Android 10 or newer")
         }
-        val id = wm.addNetwork(conf)
-        if (id == -1) return JoinResult.Failed(WppStatus.WIFI_NETWORK_UNAVAILABLE, "Android refused to add \"${c.ssid}\"")
+        if (c.security == WifiSecurity.UNSUPPORTED) {
+            return JoinResult.Failed(WppStatus.WIFI_INCORRECT_CREDENTIALS, "security mode ${c.securityMode} is not supported")
+        }
+
+        // 1. Reuse an existing saved configuration (avoids addNetwork() == -1 on Samsung Android 9).
+        val existing = runCatching {
+            wm.configuredNetworks?.firstOrNull { unquote(it.SSID) == c.ssid }
+        }.getOrNull()
+
+        val id: Int
+        if (existing != null && existing.networkId != -1) {
+            id = existing.networkId
+            legacyNetworkCreatedByUs = false
+            log.i("wireless: reusing saved Wi-Fi configuration for \"${c.ssid}\" (id=$id)")
+        } else {
+            fun buildConf(includeBssid: Boolean) = android.net.wifi.WifiConfiguration().apply {
+                SSID = "\"${c.ssid}\""
+                if (includeBssid && matchBssid && c.bssid != null) BSSID = c.bssid
+                when (c.security) {
+                    WifiSecurity.OPEN -> allowedKeyManagement.set(android.net.wifi.WifiConfiguration.KeyMgmt.NONE)
+                    // A transition-mode (WPA2/WPA3) access point accepts a WPA2 PSK.
+                    WifiSecurity.WPA2_PERSONAL, WifiSecurity.WPA2_WPA3_PERSONAL -> {
+                        allowedKeyManagement.set(android.net.wifi.WifiConfiguration.KeyMgmt.WPA_PSK)
+                        preSharedKey = "\"${c.password}\""
+                    }
+                    else -> {}
+                }
+            }
+            var added = wm.addNetwork(buildConf(includeBssid = true))
+            if (added == -1 && matchBssid && c.bssid != null) {
+                log.w("wireless: addNetwork refused with BSSID; retrying without BSSID")
+                added = wm.addNetwork(buildConf(includeBssid = false))
+            }
+            if (added == -1) {
+                return JoinResult.Failed(
+                    WppStatus.WIFI_NETWORK_UNAVAILABLE,
+                    "Android refused to add \"${c.ssid}\" (connect to it once in Wi-Fi settings)"
+                )
+            }
+            id = added
+            legacyNetworkCreatedByUs = true
+        }
         legacyNetworkId = id
-        log.i("wireless: joining the car's Wi-Fi (Android 8/9)")
+        log.i("wireless: joining the car's Wi-Fi (Android 8/9, id=$id)")
 
         val result = CompletableFuture<JoinResult>()
         pending = result
@@ -229,12 +327,12 @@ internal class HeadUnitNetwork(
             override fun onAvailable(n: Network) {
                 if (!ours()) return
                 network = n
-                connectivity.getLinkProperties(n)?.let { if (ipv4(it) != null) result.complete(joined(it)) }
+                connectivity.getLinkProperties(n)?.let { if (ipv4(it) != null) result.complete(joined(it, n)) }
             }
 
             override fun onLinkPropertiesChanged(n: Network, lp: LinkProperties) {
                 if (network == null && ours()) network = n
-                if (n == network && ipv4(lp) != null) result.complete(joined(lp))
+                if (n == network && ipv4(lp) != null) result.complete(joined(lp, n))
             }
 
             override fun onLost(n: Network) {
@@ -245,9 +343,12 @@ internal class HeadUnitNetwork(
         }
         callback = cb
         connectivity.registerNetworkCallback(listen, cb)
-        wm.disconnect()
-        wm.enableNetwork(id, true)
-        wm.reconnect()
+        // Avoid tearing down the link if the phone is already associated with this exact networkId.
+        if (wm.connectionInfo?.networkId != id) {
+            wm.disconnect()
+            wm.enableNetwork(id, true)
+            wm.reconnect()
+        }
         return try {
             result.get(timeoutMs + 5_000, TimeUnit.MILLISECONDS)
         } catch (e: TimeoutException) {
@@ -362,7 +463,7 @@ internal class HeadUnitNetwork(
         log.i("wireless: already connected to the car's Wi-Fi, using that network")
         network = n
         callback = cb
-        return joined(lp)
+        return joined(lp, n)
     }
 
     private fun onExistingLost(n: Network, found: CompletableFuture<Network>) {
@@ -371,8 +472,9 @@ internal class HeadUnitNetwork(
         onLost?.invoke()
     }
 
-    private fun joined(lp: LinkProperties): JoinResult.Joined {
+    private fun joined(lp: LinkProperties, n: Network? = network): JoinResult.Joined {
         holdRadio()
+        keepCellularAlive(n)
         val gateway = lp.routes.firstOrNull { it.isDefaultRoute && it.gateway is Inet4Address }?.gateway
             ?: if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) lp.dhcpServerAddress else null
         return JoinResult.Joined(localAddress = ipv4(lp)?.hostAddress, gateway = gateway?.hostAddress)
