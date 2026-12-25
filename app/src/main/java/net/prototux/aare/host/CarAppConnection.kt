@@ -117,6 +117,7 @@ class CarAppConnection(
     val themeColors: AppThemeColors by lazy { CarAppTheme.load(context, info.service) }
     /** A MapTemplate with a new header title is a new screen for this app ([TemplateQuirks.mapHeaderStartsScreen]). */
     private val mapHeaderStartsScreen: Boolean by lazy { TemplateQuirks.mapHeaderStartsScreen(info.packageName, installedVersion()) }
+    private val isNeshan: Boolean by lazy { info.packageName.contains("neshan", ignoreCase = true) }
 
     private val main = Handler(Looper.getMainLooper())
     private var carApp: ICarApp? = null
@@ -282,7 +283,10 @@ class CarAppConnection(
             else -> SurfaceHolder.OTHER_OWNER
         }
         // The catalog's version, not a fresh read: this runs at every surface, and a stale one only restarts an updated app until the next scan.
-        val sizedOnce = TemplateQuirks.mapSizedOnce(info.packageName, info.versionCode)
+        val sizedOnce = TemplateQuirks.mapSizedOnce(info.packageName, info.versionCode) || (isNeshan && !navigating)
+        if (isNeshan) {
+            DiagLog.add("car apps: Neshan surfaceAvailable ${width}x${height}@${dpi} (prev=${previous?.width}x${previous?.height}, holder=$holder, sizedOnce=$sizedOnce, nav=$navigating, envDp=${env.screenWidthDp}x${env.screenHeightDp})")
+        }
         for (step in surfaceCalls(holder, previous?.size(), SurfaceSize(width, height, dpi), surfaceGoneSent, sizedOnce)) when (step) {
             SurfaceCall.RELEASE_OTHER_OWNER -> surfaceOwner?.let { surfaceDestroyed(it) }
             // The same surface at a new size (the map area resized: a card opened, the dashboard's map
@@ -311,6 +315,10 @@ class CarAppConnection(
         val now = surface ?: return
         val first = sessionSurfaceSize ?: return
         if (!resizeRestart(status, first, now.size())) return
+        if (isNeshan && navigating) {
+            DiagLog.add("car apps: Neshan resized while navigating; skipping session restart")
+            return
+        }
         Log.i(TAG, "${info.packageName}: map surface now ${now.width}x${now.height}, was ${first.width}x${first.height}: restarting its session")
         DiagLog.add("car apps: ${info.packageName} restarted for a quirk (${TemplateQuirks.MAP_SIZED_ONCE_NAME})")
         if (navigating) { navigating = false; trip = null; env.navigationEnded(this) }
@@ -343,6 +351,7 @@ class CarAppConnection(
         if (r == visibleArea) return
         visibleArea = Rect(r)
         val cb = surfaceCallback ?: return
+        if (isNeshan) DiagLog.add("car apps: Neshan visibleArea (${r.left},${r.top})-(${r.right},${r.bottom}) surf=${surface?.width}x${surface?.height}")
         if (surface != null) call("onVisibleAreaChanged") { cb.onVisibleAreaChanged(r, it) }
     }
 
@@ -364,6 +373,7 @@ class CarAppConnection(
         call("onSurfaceAvailable") { cb.onSurfaceAvailable(Bundleable.create(container), it) }
         surfaceGoneSent = false
         if (sessionSurfaceSize == null) sessionSurfaceSize = container.size()
+        if (isNeshan) configurationChanged()
         visibleArea?.let { r -> call("onVisibleAreaChanged") { cb.onVisibleAreaChanged(r, it) } }
         stableArea?.let { r -> call("onStableAreaChanged") { cb.onStableAreaChanged(r, it) } }
     }
@@ -502,11 +512,15 @@ class CarAppConnection(
     }
 
     private fun configuration(): Configuration = Configuration(context.resources.configuration).apply {
-        screenWidthDp = env.screenWidthDp
-        screenHeightDp = env.screenHeightDp
-        smallestScreenWidthDp = minOf(env.screenWidthDp, env.screenHeightDp)
-        densityDpi = env.densityDpi
-        orientation = if (env.screenWidthDp >= env.screenHeightDp) Configuration.ORIENTATION_LANDSCAPE else Configuration.ORIENTATION_PORTRAIT
+        val surf = surface
+        val cfgW = if (isNeshan && surf != null && surf.dpi > 0 && surf.width > 0) (surf.width * 160 / surf.dpi).coerceAtLeast(1) else env.screenWidthDp
+        val cfgH = if (isNeshan && surf != null && surf.dpi > 0 && surf.height > 0) (surf.height * 160 / surf.dpi).coerceAtLeast(1) else env.screenHeightDp
+        val cfgDpi = if (isNeshan && surf != null && surf.dpi > 0) surf.dpi else env.densityDpi
+        screenWidthDp = cfgW
+        screenHeightDp = cfgH
+        smallestScreenWidthDp = minOf(cfgW, cfgH)
+        densityDpi = cfgDpi
+        orientation = if (cfgW >= cfgH) Configuration.ORIENTATION_LANDSCAPE else Configuration.ORIENTATION_PORTRAIT
         uiMode = (uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or
             (if (env.night) Configuration.UI_MODE_NIGHT_YES else Configuration.UI_MODE_NIGHT_NO)
     }
