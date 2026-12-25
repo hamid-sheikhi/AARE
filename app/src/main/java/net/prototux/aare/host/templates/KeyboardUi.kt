@@ -69,7 +69,7 @@ private sealed interface Key {
     data class Gap(override val weight: Float) : Key
 }
 
-private enum class FnKind { Shift, Backspace, Symbols, Letters, Space, Submit, Hide, Language, Zwnj }
+private enum class FnKind { Shift, Backspace, Symbols, Letters, Space, Submit, Hide, Language, Zwnj, SafeEnd }
 
 private val LETTERS = listOf("qwertyuiop", "asdfghjkl", "zxcvbnm")
 private val SYMBOLS = listOf("1234567890", "@#&_-+()/", "*\"':;!?")
@@ -78,26 +78,47 @@ private val SYMBOLS = listOf("1234567890", "@#&_-+()/", "*\"':;!?")
 private val PERSIAN = listOf("ضصثقفغعهخحجچ", "شسیبلاتنمکگ", "ظطژزرذدپوآ")
 private val PERSIAN_EXTRA = listOf("۱۲۳۴۵۶۷۸۹۰", "ئؤأإآءة؛،؟", "«»٪×÷ـ-+")
 
+// Session-remembered keyboard preferences (main thread only).
+// rightMarginMode: 1 = 104.dp (clears TF790 right taskbar), 2 = 156.dp, 0 = 0.dp (full width).
+private var savedRightMarginMode = 1
+private var savedPersian: Boolean? = null
+
 /**
  * A car-sized on-screen keyboard. The app is drawn on a virtual display streamed to the car,
  * where the phone's IME cannot appear, so text entry needs its own keyboard.
  *
- * Patched to add a full Persian (فارسی) layout with a فا/EN toggle, Persian digits/extras,
- * and a dedicated half-space (ZWNJ, \u200C) key.
+ * Patched for TF790 / ZLink5:
+ *  - Full Persian (فارسی) layout with a فا/EN toggle, Persian digits/extras, and ZWNJ (\u200C).
+ *  - Right-side safe margin (default 104.dp) with a 1-tap cycle key (◄/◄◄/►) between 104.dp,
+ *    156.dp, and 0.dp so floating head-unit right-side taskbars never cover Search/Backspace.
  */
 @Composable
 internal fun CarKeyboard(mode: KeyboardMode, sink: KeyboardSink, submitIcon: ImageVector, modifier: Modifier = Modifier, keyHeight: Dp = 58.dp) {
     var symbols by remember { mutableStateOf(false) }
     var shift by remember { mutableStateOf(false) }
+    var rightMarginMode by remember { mutableStateOf(savedRightMarginMode) }
     var persian by remember(mode) {
-        mutableStateOf(mode != KeyboardMode.Email && Locale.getDefault().language.equals("fa", ignoreCase = true))
+        mutableStateOf(
+            mode != KeyboardMode.Email &&
+                (savedPersian ?: Locale.getDefault().language.equals("fa", ignoreCase = true))
+        )
+    }
+    val rightPad = when (rightMarginMode) {
+        1 -> 104.dp
+        2 -> 156.dp
+        else -> 0.dp
     }
     val rows: List<List<Key>> = when (mode) {
         KeyboardMode.Number, KeyboardMode.Phone -> listOf(
             listOf(Key.Char("1"), Key.Char("2"), Key.Char("3"), Key.Fn(FnKind.Backspace, 1f)),
             listOf(Key.Char("4"), Key.Char("5"), Key.Char("6"), Key.Fn(FnKind.Submit, 1f)),
             listOf(Key.Char("7"), Key.Char("8"), Key.Char("9"), Key.Fn(FnKind.Hide, 1f)),
-            listOf(Key.Char(if (mode == KeyboardMode.Phone) "+" else "."), Key.Char("0"), Key.Char(if (mode == KeyboardMode.Phone) "#" else "-"), Key.Gap(1f)),
+            listOf(
+                Key.Char(if (mode == KeyboardMode.Phone) "+" else "."),
+                Key.Char("0"),
+                Key.Char(if (mode == KeyboardMode.Phone) "#" else "-"),
+                Key.Fn(FnKind.SafeEnd, 1f),
+            ),
         )
         else -> {
             val email = mode == KeyboardMode.Email
@@ -117,23 +138,29 @@ internal fun CarKeyboard(mode: KeyboardMode, sink: KeyboardSink, submitIcon: Ima
                 src[2].map { Key.Char(it.toString()) } +
                 listOf(Key.Fn(FnKind.Backspace, if (persian && !symbols && !shift) 1.3f else 1.4f))
             val r4 = listOfNotNull(
-                Key.Fn(if (symbols) FnKind.Letters else FnKind.Symbols, 1.4f),
-                Key.Fn(FnKind.Language, 1.2f),
-                if (email) Key.Char("@") else if (persian) Key.Char("،") else Key.Char(","),
-                Key.Fn(FnKind.Space, if (email) 3.0f else if (persian) 3.4f else 4.0f),
+                Key.Fn(if (symbols) FnKind.Letters else FnKind.Symbols, 1.3f),
+                Key.Fn(FnKind.Language, 1.1f),
+                if (email) Key.Char("@", 0.9f) else if (persian) Key.Char("،", 0.9f) else Key.Char(",", 0.9f),
+                Key.Fn(FnKind.Space, if (email) 2.6f else if (persian) 2.8f else 3.6f),
                 if (email) Key.Char(".com", 1.1f) else null,
-                if (persian && !email) Key.Fn(FnKind.Zwnj, 1.1f) else null,
-                Key.Char("."),
-                Key.Fn(FnKind.Hide, 1f),
-                Key.Fn(FnKind.Submit, 1.4f),
+                if (persian && !email) Key.Fn(FnKind.Zwnj, 1.0f) else null,
+                Key.Char(".", 0.9f),
+                Key.Fn(FnKind.Hide, 0.95f),
+                Key.Fn(FnKind.SafeEnd, 0.9f),
+                Key.Fn(FnKind.Submit, 1.35f),
             )
             listOf(r1, r2, r3, r4)
         }
     }
     val scheme = MaterialTheme.colorScheme
     Column(
-        // A grid: tilts move key to key, see rotaryArea.
-        modifier.rotaryArea(tiltWithin = true).fillMaxWidth().background(scheme.surfaceContainerLow).padding(8.dp),
+        // Shrink from the right edge so the head unit's floating right taskbar stays clear of keys.
+        modifier
+            .fillMaxWidth()
+            .padding(end = rightPad)
+            .rotaryArea(tiltWithin = true)
+            .background(scheme.surfaceContainerLow)
+            .padding(8.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         rows.forEach { row ->
@@ -156,6 +183,7 @@ internal fun CarKeyboard(mode: KeyboardMode, sink: KeyboardSink, submitIcon: Ima
                                 key.kind == FnKind.Submit -> scheme.primary to scheme.onPrimary
                                 key.kind == FnKind.Shift && shift -> scheme.primaryContainer to scheme.onPrimaryContainer
                                 key.kind == FnKind.Language && persian -> scheme.secondaryContainer to scheme.onSecondaryContainer
+                                key.kind == FnKind.SafeEnd && rightMarginMode > 0 -> scheme.tertiaryContainer to scheme.onTertiaryContainer
                                 else -> scheme.surfaceContainerHigh to scheme.onSurface
                             }
                             KeyCap(m, bg, onClick = {
@@ -164,7 +192,20 @@ internal fun CarKeyboard(mode: KeyboardMode, sink: KeyboardSink, submitIcon: Ima
                                     FnKind.Backspace -> sink.backspace()
                                     FnKind.Symbols -> { symbols = true; shift = false }
                                     FnKind.Letters -> { symbols = false; shift = false }
-                                    FnKind.Language -> { persian = !persian; symbols = false; shift = false }
+                                    FnKind.Language -> {
+                                        persian = !persian
+                                        savedPersian = persian
+                                        symbols = false
+                                        shift = false
+                                    }
+                                    FnKind.SafeEnd -> {
+                                        rightMarginMode = when (rightMarginMode) {
+                                            1 -> 2
+                                            2 -> 0
+                                            else -> 1
+                                        }
+                                        savedRightMarginMode = rightMarginMode
+                                    }
                                     FnKind.Zwnj -> sink.type("\u200C")
                                     FnKind.Space -> sink.type(" ")
                                     FnKind.Submit -> sink.submit()
@@ -176,6 +217,14 @@ internal fun CarKeyboard(mode: KeyboardMode, sink: KeyboardSink, submitIcon: Ima
                                     FnKind.Letters -> Text(if (persian) "ابپ" else stringResource(R.string.kbd_letters_label), style = MaterialTheme.typography.labelLarge, color = fg)
                                     FnKind.Language -> Text(if (persian) "EN" else "فا", style = MaterialTheme.typography.labelLarge, color = fg)
                                     FnKind.Zwnj -> Text("ن‌ف", style = MaterialTheme.typography.labelLarge, color = fg, maxLines = 1)
+                                    FnKind.SafeEnd -> {
+                                        val sym = when (rightMarginMode) {
+                                            1 -> "◄"
+                                            2 -> "◄◄"
+                                            else -> "►"
+                                        }
+                                        Text(sym, style = MaterialTheme.typography.labelLarge, color = fg, maxLines = 1)
+                                    }
                                     FnKind.Shift -> if (persian && !symbols) {
                                         Text(if (shift) "ابپ" else "آء", style = MaterialTheme.typography.labelLarge, color = fg, maxLines = 1)
                                     } else {
