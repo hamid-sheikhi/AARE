@@ -721,6 +721,14 @@ class CarSession(
                     startVideoReports()
                     encoder?.requestKeyFrame()
                     display?.invalidate()
+                    // Aftermarket units (e.g. ZLink5) can attach their decoder slightly after answering
+                    // PROJECTED on first connect; send one follow-up IDR + redraw to clear black starts.
+                    main.postDelayed({
+                        if (!closed && video?.focused == true) {
+                            encoder?.requestKeyFrame()
+                            display?.invalidate()
+                        }
+                    }, 1_500L)
                 }
             }
         }
@@ -887,7 +895,7 @@ class CarSession(
         val ch = video ?: return
         val targetBitrate = VideoEncoder.defaultBitrate(w, h, fps, wireless = wireless)
         val useCbr = wireless || settings.constantBitrateVideo
-        val iFrameSec = if (wireless) 3 else 2
+        val iFrameSec = 2
         // lateinit: the sink below needs to know whether its encoder is still the current one.
         lateinit var enc: VideoEncoder
         enc = VideoEncoder(w, h, fps, kind = videoCodec, bitrate = targetBitrate, constantBitrate = useCbr,
@@ -976,6 +984,7 @@ class CarSession(
             val action = videoWatch.onStallTick(SystemClock.elapsedRealtime(), focused = video?.focused == true)
             if (action is VideoWatch.StallAction.Redraw) {
                 action.line?.let { DiagLog.add(it) }
+                encoder?.requestKeyFrame()
                 display?.invalidate()
             }
             main.postDelayed(this, videoWatch.stallCheckMs)
