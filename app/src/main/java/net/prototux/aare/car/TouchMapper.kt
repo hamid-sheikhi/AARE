@@ -11,7 +11,10 @@ import kotlin.math.abs
 /**
  * Turns the head unit's touch reports into Android [MotionEvent]s in projection coordinates.
  *
- * Patched for TF790 / aftermarket panels:
+ * Patched for TF790 (ZJ zlink5) / aftermarket panels:
+ *  - [mapVisibleArea]: forces source extent to layout.visibleWidth x layout.visibleHeight when a
+ *    head unit declares the full frame (e.g. 1280x720) but actually emits touch coordinates in
+ *    the letterboxed visible area (e.g. 1280x480), avoiding vertical squash (+120px margin).
  *  - [preferDeclaredPanel]: forces scaling by declared touchWidth x touchHeight when a head unit
  *    reports raw panel pixels that happen to share an aspect ratio with the car's visible area.
  *  - observe() latches to maxOf(natW, visW) / maxOf(natH, visH) instead of crushing coordinates
@@ -27,6 +30,7 @@ class TouchMapper(
     nativeHeight: Int = layout.visibleHeight,
     private val calibration: TouchCalibration? = null,
     private val preferDeclaredPanel: Boolean = false,
+    private val mapVisibleArea: Boolean = false,
     private val onDiagnostic: ((String) -> Unit)? = null,
 ) {
     private val visW = layout.visibleWidth.coerceAtLeast(1)
@@ -42,8 +46,18 @@ class TouchMapper(
         aspectClose(touchWidth, touchHeight, natW, natH)
 
     // The source extent each axis's coordinates are expressed in; may latch upward on out-of-range input.
-    private var srcX = if (visiblePixels) natW else if (touchWidth > 0) touchWidth else visW
-    private var srcY = if (visiblePixels) natH else if (touchHeight > 0) touchHeight else visH
+    private var srcX = when {
+        mapVisibleArea -> visW
+        visiblePixels -> natW
+        touchWidth > 0 -> touchWidth
+        else -> visW
+    }
+    private var srcY = when {
+        mapVisibleArea -> visH
+        visiblePixels -> natH
+        touchHeight > 0 -> touchHeight
+        else -> visH
+    }
 
     private var downTime = 0L
     private val gesture = TouchGesture()
@@ -61,13 +75,14 @@ class TouchMapper(
         onDiagnostic?.invoke(
             "touch map: decl=${declX}x${declY}, nat=${natW}x${natH}, vis=${visW}x${visH}, " +
                 "frame=${layout.width}x${layout.height}, margin=(${layout.marginLeft},${layout.marginTop},${layout.marginRight},${layout.marginBottom}), " +
-                "visiblePixels=$visiblePixels, preferDeclared=$preferDeclaredPanel, src=${srcX}x${srcY}, " +
-                "calibrated=${calibration != null}"
+                "visiblePixels=$visiblePixels, preferDeclared=$preferDeclaredPanel, mapVisibleArea=$mapVisibleArea, " +
+                "src=${srcX}x${srcY}, calibrated=${calibration != null}"
         )
     }
 
     /** A coordinate past the declared panel means the panel is too small: fall back to the largest visible width/height. */
     internal fun observe(x: Int, y: Int) {
+        if (mapVisibleArea) return
         if (declX > 0 && srcX == declX && x > declX) {
             srcX = maxOf(natW, visW)
             onDiagnostic?.invoke("touch latch: raw x=$x > declX=$declX -> srcX=$srcX (visW=$visW, natW=$natW)")
