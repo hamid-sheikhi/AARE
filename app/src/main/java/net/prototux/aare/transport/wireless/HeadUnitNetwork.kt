@@ -15,6 +15,8 @@ import android.net.wifi.WifiInfo
 import android.net.wifi.WifiManager
 import android.net.wifi.WifiNetworkSpecifier
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import androidx.annotation.RequiresApi
 import net.prototux.aare.aap.AapLog
 import net.prototux.aare.aap.wireless.JoinResult
@@ -44,9 +46,9 @@ import java.util.concurrent.TimeoutException
  *  - Never deletes a user-saved WifiConfiguration in release(); only removes configs AARE added.
  *  - Skips disconnect()/reconnect() if already associated with the target networkId.
  *  - Requests and holds a TRANSPORT_CELLULAR + NET_CAPABILITY_INTERNET network while connected
- *    on Android 8/9, and reports the car Wi-Fi as having no internet when unvalidated so Android
- *    keeps routing internet traffic (e.g. Neshan) over mobile data while AARE's TCP socket stays
- *    bound to the car's Wi-Fi.
+ *    on Android 8/9, reports the car Wi-Fi as having no internet when unvalidated (including
+ *    after cellular reconnects and a +3s check), and logs activeNetwork vs cell/wifi state so
+ *    Samsung One UI's acceptUnvalidated/Keep-Wi-Fi trap is immediately visible in DiagLog.
  */
 @SuppressLint("MissingPermission") // checked by WirelessConnector before use
 internal class HeadUnitNetwork(
@@ -63,6 +65,7 @@ internal class HeadUnitNetwork(
     private val context = context.applicationContext
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
     private val wifi = context.getSystemService(WifiManager::class.java)
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     /** The joined network; null until [join] succeeded. */
     @Volatile var network: Network? = null
@@ -74,7 +77,9 @@ internal class HeadUnitNetwork(
 
     private var callback: ConnectivityManager.NetworkCallback? = null
     @Volatile private var cellularCallback: ConnectivityManager.NetworkCallback? = null
+    @Volatile private var activeCellNet: Network? = null
     @Volatile private var reportedNoInternet = false
+    @Volatile private var routeCheckRunnable: Runnable? = null
     @Volatile private var pending: CompletableFuture<JoinResult>? = null
     @Volatile private var released = false
 
@@ -110,11 +115,62 @@ internal class HeadUnitNetwork(
         radioLocks.forEach { (lock, _) -> runCatching { if (lock.isHeld) lock.release() } }
     }
 
+    private fun logRouteState(label: String, targetWifi: Network?, cellNet: Network?) {
+        val active = runCatching { connectivity.activeNetwork }.getOrNull()
+        val wifiVal = targetWifi?.let {
+            runCatching { connectivity.getNetworkCapabilities(it)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) }.getOrNull()
+        }
+        val cellVal = cellNet?.let {
+            runCatching { connectivity.getNetworkCapabilities(it)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) }.getOrNull()
+        }
+        val activeKind = when {
+            active == null -> "none"
+            active == cellNet -> "CELL"
+            active == targetWifi -> "WIFI"
+            else -> "other($active)"
+        }
+        log.i("wireless: route[$label] active=$active ($activeKind), wifi=$targetWifi(val=$wifiVal), cell=$cellNet(val=$cellVal)")
+    }
+
+    private fun reportWifiNoInternetIfNeeded(targetWifi: Network?, reason: String) {
+        if (targetWifi == null || released) return
+        val wifiValidated = runCatching {
+            connectivity.getNetworkCapabilities(targetWifi)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+        }.getOrDefault(false)
+        if (!wifiValidated && !reportedNoInternet) {
+            reportedNoInternet = true
+            runCatching { connectivity.reportNetworkConnectivity(targetWifi, false) }
+                .onSuccess { log.i("wireless: reported car Wi-Fi has no internet ($reason)") }
+                .onFailure { e -> log.w("wireless: reportNetworkConnectivity failed ($reason): ${e.message}") }
+        }
+    }
+
+    private fun scheduleRouteCheck(targetWifi: Network?) {
+        routeCheckRunnable?.let { mainHandler.removeCallbacks(it) }
+        val r = Runnable {
+            if (released) return@Runnable
+            val wifiNet = targetWifi ?: network
+            val cellNet = activeCellNet
+            logRouteState("+3s", wifiNet, cellNet)
+            // If Android still keeps the default route on the dead car Wi-Fi, re-report once.
+            if (wifiNet != null && runCatching { connectivity.activeNetwork }.getOrNull() == wifiNet) {
+                reportedNoInternet = false
+                reportWifiNoInternetIfNeeded(wifiNet, "active still on car Wi-Fi +3s")
+                // Log final state 2s later to confirm whether OS switched to cellular.
+                mainHandler.postDelayed({
+                    if (!released) logRouteState("+5s", wifiNet, activeCellNet)
+                }, 2_000L)
+            }
+        }
+        routeCheckRunnable = r
+        mainHandler.postDelayed(r, 3_000L)
+    }
+
     /**
      * Android 8/9 lack WifiNetworkSpecifier, so joining a no-internet car Wi-Fi can cause the OS
-     * to drop cellular data or send all apps (e.g. Neshan) into the dead Wi-Fi. Holding a cellular
+     * to drop cellular data or keep the default route on the dead Wi-Fi. Holding a cellular
      * internet request keeps the mobile radio alive, and reporting the car Wi-Fi unvalidated lets
-     * Android keep cellular as the default route while AARE's socket stays bound to [wifiNet].
+     * Android prefer cellular as the default route while AARE's socket stays bound to [wifiNet].
      */
     @Synchronized
     private fun keepCellularAlive(wifiNet: Network?) {
@@ -126,16 +182,22 @@ internal class HeadUnitNetwork(
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(cellNet: Network) {
                 if (released) return
+                activeCellNet = cellNet
                 val targetWifi = wifiNet ?: network
-                val wifiValidated = targetWifi?.let {
-                    connectivity.getNetworkCapabilities(it)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-                } ?: false
-                log.i("wireless: Android 8/9 cellular internet active ($cellNet); car Wi-Fi validated=$wifiValidated")
-                if (targetWifi != null && !wifiValidated && !reportedNoInternet) {
-                    reportedNoInternet = true
-                    runCatching { connectivity.reportNetworkConnectivity(targetWifi, false) }
-                        .onSuccess { log.i("wireless: reported car Wi-Fi has no internet (preferring mobile data for apps)") }
-                        .onFailure { e -> log.w("wireless: reportNetworkConnectivity failed: ${e.message}") }
+                logRouteState("cell-up", targetWifi, cellNet)
+                reportWifiNoInternetIfNeeded(targetWifi, "cell-up")
+                scheduleRouteCheck(targetWifi)
+            }
+
+            override fun onCapabilitiesChanged(cellNet: Network, caps: NetworkCapabilities) {
+                if (released) return
+                val cellVal = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                if (cellNet == activeCellNet && cellVal) {
+                    val targetWifi = wifiNet ?: network
+                    if (targetWifi != null && runCatching { connectivity.activeNetwork }.getOrNull() == targetWifi) {
+                        log.i("wireless: cell $cellNet validated while active is still car Wi-Fi $targetWifi")
+                        reportWifiNoInternetIfNeeded(targetWifi, "cell-validated")
+                    }
                 }
             }
 
@@ -144,6 +206,9 @@ internal class HeadUnitNetwork(
             }
 
             override fun onLost(cellNet: Network) {
+                if (cellNet == activeCellNet) activeCellNet = null
+                // Reset flag so a cellular reconnect (e.g. 727 -> 728) re-reports car Wi-Fi unvalidated.
+                reportedNoInternet = false
                 log.w("wireless: Android 8/9 cellular internet lost ($cellNet)")
             }
         }
@@ -158,8 +223,11 @@ internal class HeadUnitNetwork(
 
     @Synchronized
     private fun releaseCellular() {
+        routeCheckRunnable?.let { mainHandler.removeCallbacks(it) }
+        routeCheckRunnable = null
         cellularCallback?.let { runCatching { connectivity.unregisterNetworkCallback(it) } }
         cellularCallback = null
+        activeCellNet = null
         reportedNoInternet = false
     }
 
