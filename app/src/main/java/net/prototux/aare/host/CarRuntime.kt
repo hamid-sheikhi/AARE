@@ -758,6 +758,7 @@ class CarRuntime(
         if (settings.videos) {
             entries += CarAppEntry(VIDEOS_ID, context.packageName, context.getString(R.string.videos_app_label), builtinIcon(R.drawable.ic_car_videos), CarAppKind.VIDEOS)
         }
+        entries += CarAppEntry(NEXA_TV_ID, context.packageName, "Nexa TV", builtinIcon(R.drawable.ic_car_videos), CarAppKind.VIDEOS)
         for (m in messaging) {
             if (!inAppList(m.packageName, CarAppKind.MESSAGING, hidden) || entries.any { it.packageName == m.packageName }) continue
             entries += CarAppEntry(messagingId(m.packageName), m.packageName, m.label, m.icon, CarAppKind.MESSAGING)
@@ -1412,7 +1413,9 @@ class CarRuntime(
                             }
                             CarAppKind.BROWSER -> BrowserScreen(this, ui.drivingRestricted, settings.browserUrl, mod)
                             CarAppKind.CAR_DATA -> CarDataScreen(mod)
-                            CarAppKind.VIDEOS -> VideosScreen(this, ui.drivingRestricted, settings, mod)
+                            CarAppKind.VIDEOS -> if (app.id == NEXA_TV_ID) {
+                                net.prototux.aare.ui.car.NexaTvScreen(ui.drivingRestricted, onClose = { actions.openLauncher() }, mod)
+                            } else VideosScreen(this, ui.drivingRestricted, settings, mod)
                             CarAppKind.HOME -> HomeScreen(ui.home, actions, mod)
                             CarAppKind.OBD -> net.prototux.aare.ui.car.obd.ObdAppScreen(mod, ui.drivingRestricted, location = { carLocation })
                             CarAppKind.PHONE -> PhoneScreen(this, mod)
@@ -1476,6 +1479,7 @@ class CarRuntime(
         const val BROWSER_ID = "browser"
         const val CAR_DATA_ID = "car-data"
         const val VIDEOS_ID = "videos"
+        const val NEXA_TV_ID = "nexa-tv"
         const val HOME_ID = "home"
         const val OBD_ID = "obd"
         const val PHONE_ID = "phone"
