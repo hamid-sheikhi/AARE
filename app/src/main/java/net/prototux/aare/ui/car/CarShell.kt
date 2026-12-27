@@ -41,7 +41,6 @@ import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Home
-import androidx.compose.material.icons.rounded.LiveTv
 import androidx.compose.material.icons.rounded.Map
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Stop
@@ -220,20 +219,6 @@ internal fun ContentArea(
             android.util.Log.d("AareFocus", "screen ${state.screen}: focus fell off the screen, back into the content (ok=$ok)")
         }
     }
-    var nexaOpen by remember { mutableStateOf(false) }
-    LaunchedEffect(state.screen, launcherHome) {
-        if (state.screen != CarScreen.Launcher && !(launcherHome && state.screen == CarScreen.Dashboard)) {
-            nexaOpen = false
-        }
-    }
-    if (nexaOpen) {
-        NexaTvScreen(
-            driving = state.drivingRestricted,
-            onClose = { nexaOpen = false },
-            modifier = modifier.fillMaxHeight().rotaryArea(),
-        )
-        return
-    }
     AnimatedContent(
         targetState = state.screen,
         transitionSpec = { fadeIn(tween(160)) togetherWith fadeOut(tween(120)) },
@@ -242,18 +227,18 @@ internal fun ContentArea(
         label = "screen",
     ) { screen ->
         when (screen) {
-            CarScreen.Dashboard -> if (launcherHome) Launcher(state, actions, Modifier.fillMaxSize(), onOpenNexaTv = { nexaOpen = true }) else Box(Modifier.fillMaxSize()) {
+            CarScreen.Dashboard -> if (launcherHome) Launcher(state, actions, Modifier.fillMaxSize()) else Box(Modifier.fillMaxSize()) {
                 Wallpaper(state, Modifier.fillMaxSize())
                 Dashboard(state, actions, navMap, Modifier.fillMaxSize(), gutter)
             }
-            CarScreen.Launcher -> Launcher(state, actions, Modifier.fillMaxSize(), onOpenNexaTv = { nexaOpen = true })
+            CarScreen.Launcher -> Launcher(state, actions, Modifier.fillMaxSize())
             is CarScreen.App -> {
                 val app = state.app(screen.appId)
                 val secondary = app?.let { state.app(state.secondaryAppId) }
                 when {
                     app != null && secondary != null -> SplitPane(app, secondary, state, actions, appContent, Modifier.fillMaxSize())
                     app != null -> appContent(app, Modifier.fillMaxSize())
-                    launcherHome -> Launcher(state, actions, Modifier.fillMaxSize(), onOpenNexaTv = { nexaOpen = true })
+                    launcherHome -> Launcher(state, actions, Modifier.fillMaxSize())
                     else -> Dashboard(state, actions, navMap, Modifier.fillMaxSize(), gutter)
                 }
             }
@@ -1149,17 +1134,7 @@ internal fun filterLauncherApps(apps: List<CarAppEntry>, query: String): List<Ca
     if (query.isBlank()) apps else apps.filter { it.label.contains(query, ignoreCase = true) }
 
 @Composable
-internal fun Launcher(state: CarUiState, actions: CarActions, modifier: Modifier, onOpenNexaTv: (() -> Unit)? = null) {
-    var localNexaOpen by remember { mutableStateOf(false) }
-    val openNexa: () -> Unit = onOpenNexaTv ?: { localNexaOpen = true }
-    if (localNexaOpen) {
-        NexaTvScreen(
-            driving = state.drivingRestricted,
-            onClose = { localNexaOpen = false },
-            modifier = modifier.fillMaxSize().rotaryArea(),
-        )
-        return
-    }
+internal fun Launcher(state: CarUiState, actions: CarActions, modifier: Modifier) {
     var query by remember { mutableStateOf("") }
     var keyboardWanted by remember { mutableStateOf(false) }
     val keyboard = keyboardWanted && !state.drivingRestricted
@@ -1197,23 +1172,6 @@ internal fun Launcher(state: CarUiState, actions: CarActions, modifier: Modifier
         ) {
             if (apps.isEmpty()) item(span = { GridItemSpan(maxLineSpan) }) {
                 Text(stringResource(R.string.common_no_items), style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-            if (query.isBlank() || "nexa tv تلویزیون زنده".contains(query.trim(), ignoreCase = true)) {
-                item(key = "__nexa_tv__") {
-                    Column(
-                        Modifier.clip(MaterialTheme.shapes.medium).carClickable(MaterialTheme.shapes.medium) { openNexa() }.padding(12.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                    ) {
-                        Box(
-                            Modifier.size(80.dp).clip(LocalCarTheme.current.appIcon).background(MaterialTheme.colorScheme.primaryContainer),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(Icons.Rounded.LiveTv, "Nexa TV", tint = MaterialTheme.colorScheme.onPrimaryContainer, modifier = Modifier.size(44.dp))
-                        }
-                        Spacer(Modifier.height(10.dp))
-                        Text("Nexa TV", style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                }
             }
             // Already in the user's order (CarRuntime.applyApps).
             items(apps, key = { it.id }) { app ->
