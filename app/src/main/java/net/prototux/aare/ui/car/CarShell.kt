@@ -1150,6 +1150,16 @@ internal fun filterLauncherApps(apps: List<CarAppEntry>, query: String): List<Ca
 
 @Composable
 internal fun Launcher(state: CarUiState, actions: CarActions, modifier: Modifier, onOpenNexaTv: (() -> Unit)? = null) {
+    var localNexaOpen by remember { mutableStateOf(false) }
+    val openNexa: () -> Unit = onOpenNexaTv ?: { localNexaOpen = true }
+    if (localNexaOpen) {
+        NexaTvScreen(
+            driving = state.drivingRestricted,
+            onClose = { localNexaOpen = false },
+            modifier = modifier.fillMaxSize().rotaryArea(),
+        )
+        return
+    }
     var query by remember { mutableStateOf("") }
     var keyboardWanted by remember { mutableStateOf(false) }
     val keyboard = keyboardWanted && !state.drivingRestricted
@@ -1188,10 +1198,10 @@ internal fun Launcher(state: CarUiState, actions: CarActions, modifier: Modifier
             if (apps.isEmpty()) item(span = { GridItemSpan(maxLineSpan) }) {
                 Text(stringResource(R.string.common_no_items), style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            if (onOpenNexaTv != null && (query.isBlank() || "nexa tv تلویزیون زنده".contains(query.trim(), ignoreCase = true))) {
+            if (query.isBlank() || "nexa tv تلویزیون زنده".contains(query.trim(), ignoreCase = true)) {
                 item(key = "__nexa_tv__") {
                     Column(
-                        Modifier.clip(MaterialTheme.shapes.medium).carClickable(MaterialTheme.shapes.medium) { onOpenNexaTv() }.padding(12.dp),
+                        Modifier.clip(MaterialTheme.shapes.medium).carClickable(MaterialTheme.shapes.medium) { openNexa() }.padding(12.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
                         Box(
