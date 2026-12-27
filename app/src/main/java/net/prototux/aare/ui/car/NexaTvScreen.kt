@@ -6,7 +6,6 @@ import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -64,6 +63,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -387,7 +387,7 @@ internal fun NexaTvScreen(
                 Modifier
                     .fillMaxSize()
                     .background(Color.Black)
-                    .clickable { controlsVisible = !controlsVisible },
+                    .carClickable(RectangleShape) { controlsVisible = !controlsVisible },
                 contentAlignment = Alignment.Center,
             ) {
                 NexaVideoSurface(player, videoAspect, Modifier.fillMaxSize())
@@ -436,7 +436,7 @@ internal fun NexaTvScreen(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(8.dp))
                                     .background(Color.White.copy(alpha = 0.16f))
-                                    .clickable { cycleRightMargin() }
+                                    .carClickable(RoundedCornerShape(8.dp)) { cycleRightMargin() }
                                     .padding(horizontal = 10.dp, vertical = 6.dp),
                             )
                             Spacer(Modifier.width(8.dp))
@@ -528,7 +528,7 @@ internal fun NexaTvScreen(
                                         if (selected) MaterialTheme.colorScheme.primary
                                         else MaterialTheme.colorScheme.surfaceContainerHigh,
                                     )
-                                    .clickable { selectedGroup = g }
+                                    .carClickable(RoundedCornerShape(8.dp)) { selectedGroup = g }
                                     .padding(horizontal = 10.dp, vertical = 6.dp),
                             ) {
                                 Text(
@@ -562,7 +562,7 @@ internal fun NexaTvScreen(
                                 Modifier
                                     .clip(RoundedCornerShape(8.dp))
                                     .background(MaterialTheme.colorScheme.primaryContainer)
-                                    .clickable { loadPlaylist(preset) }
+                                    .carClickable(RoundedCornerShape(8.dp)) { loadPlaylist(preset) }
                                     .padding(horizontal = 14.dp, vertical = 8.dp),
                             ) {
                                 Text("تلاش مجدد", color = MaterialTheme.colorScheme.onPrimaryContainer)
@@ -591,7 +591,7 @@ internal fun NexaTvScreen(
                                                 RoundedCornerShape(10.dp),
                                             ) else Modifier,
                                         )
-                                        .clickable {
+                                        .carClickable(RoundedCornerShape(10.dp)) {
                                             editTarget = NexaEditTarget.NONE
                                             playChannel(ch, forceReload = true)
                                         }
@@ -626,7 +626,7 @@ internal fun NexaTvScreen(
                                         modifier = Modifier
                                             .size(28.dp)
                                             .clip(CircleShape)
-                                            .clickable { toggleFavorite(ch) }
+                                            .carClickable(CircleShape) { toggleFavorite(ch) }
                                             .padding(4.dp),
                                     )
                                 }
@@ -641,7 +641,7 @@ internal fun NexaTvScreen(
                         Modifier
                             .weight(1f)
                             .fillMaxWidth()
-                            .clickable {
+                            .carClickable(RectangleShape) {
                                 if (activeChannel != null) {
                                     fullScreen = true
                                     controlsVisible = true
@@ -775,7 +775,7 @@ private fun NexaTopBar(
                         if (selected) MaterialTheme.colorScheme.primary
                         else MaterialTheme.colorScheme.surfaceContainerHigh,
                     )
-                    .clickable { onSelectPreset(p) }
+                    .carClickable(RoundedCornerShape(8.dp)) { onSelectPreset(p) }
                     .padding(horizontal = 10.dp, vertical = 6.dp),
             ) {
                 Text(
@@ -794,7 +794,7 @@ private fun NexaTopBar(
             modifier = Modifier
                 .clip(RoundedCornerShape(8.dp))
                 .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                .clickable(onClick = onCycleMargin)
+                .carClickable(RoundedCornerShape(8.dp), onClick = onCycleMargin)
                 .padding(horizontal = 8.dp, vertical = 6.dp),
         )
         if (loading) {
@@ -896,7 +896,7 @@ private fun NexaCircleButton(
             .size(40.dp)
             .clip(CircleShape)
             .background(bg)
-            .clickable(onClick = onClick),
+            .carClickable(CircleShape, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         Icon(icon, contentDescription, tint = fg, modifier = Modifier.size(22.dp))
@@ -968,7 +968,7 @@ private fun NexaStatusOverlay(
                 Modifier
                     .clip(RoundedCornerShape(8.dp))
                     .background(MaterialTheme.colorScheme.primary)
-                    .clickable(onClick = onRetry)
+                    .carClickable(RoundedCornerShape(8.dp), onClick = onRetry)
                     .padding(horizontal = 16.dp, vertical = 8.dp),
             ) {
                 Text("تلاش مجدد", color = MaterialTheme.colorScheme.onPrimary, style = MaterialTheme.typography.labelLarge)
