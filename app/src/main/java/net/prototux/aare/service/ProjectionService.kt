@@ -225,6 +225,7 @@ class ProjectionService : Service() {
         if (lanSession) { lanSessionSettled(); settings.headUnitServerLan = false }
         tcpServer?.stop()
         projection?.stop()
+        runCatching { wifiLock?.takeIf { it.isHeld }?.release() }
         wakeLock?.takeIf { it.isHeld }?.release()
         scope.cancel()
         _state.value = State()
