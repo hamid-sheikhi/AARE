@@ -93,7 +93,14 @@ private var savedPersian: Boolean? = null
  *    156.dp, and 0.dp so floating head-unit right-side taskbars never cover Search/Backspace.
  */
 @Composable
-internal fun CarKeyboard(mode: KeyboardMode, sink: KeyboardSink, submitIcon: ImageVector, modifier: Modifier = Modifier, keyHeight: Dp = 58.dp) {
+internal fun CarKeyboard(
+    mode: KeyboardMode,
+    sink: KeyboardSink,
+    submitIcon: ImageVector,
+    modifier: Modifier = Modifier,
+    keyHeight: Dp = 58.dp,
+    applyRightMargin: Boolean = true,
+) {
     var symbols by remember { mutableStateOf(false) }
     var shift by remember { mutableStateOf(false) }
     var rightMarginMode by remember { mutableStateOf(savedRightMarginMode) }
@@ -103,7 +110,10 @@ internal fun CarKeyboard(mode: KeyboardMode, sink: KeyboardSink, submitIcon: Ima
                 (savedPersian ?: Locale.getDefault().language.equals("fa", ignoreCase = true))
         )
     }
-    val rightPad = when (rightMarginMode) {
+    val compact = keyHeight <= 42.dp
+    val rightPad = if (!applyRightMargin) {
+        0.dp
+    } else when (rightMarginMode) {
         1 -> 104.dp
         2 -> 156.dp
         else -> 0.dp
@@ -153,6 +163,9 @@ internal fun CarKeyboard(mode: KeyboardMode, sink: KeyboardSink, submitIcon: Ima
         }
     }
     val scheme = MaterialTheme.colorScheme
+    val outerPad = if (compact) 4.dp else 8.dp
+    val keyGap = if (compact) 3.dp else 6.dp
+    val iconSz = if (compact) 20.dp else 30.dp
     Column(
         // Shrink from the right edge so the head unit's floating right taskbar stays clear of keys.
         modifier
@@ -160,11 +173,11 @@ internal fun CarKeyboard(mode: KeyboardMode, sink: KeyboardSink, submitIcon: Ima
             .padding(end = rightPad)
             .rotaryArea(tiltWithin = true)
             .background(scheme.surfaceContainerLow)
-            .padding(8.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
+            .padding(outerPad),
+        verticalArrangement = Arrangement.spacedBy(keyGap),
     ) {
         rows.forEach { row ->
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(keyGap)) {
                 row.forEach { key ->
                     val m = Modifier.weight(key.weight).height(keyHeight)
                     when (key) {
@@ -175,7 +188,13 @@ internal fun CarKeyboard(mode: KeyboardMode, sink: KeyboardSink, submitIcon: Ima
                                 sink.type(label)
                                 shift = false
                             }) {
-                                Text(label, style = MaterialTheme.typography.headlineSmall, color = scheme.onSurface, maxLines = 1, overflow = TextOverflow.Clip)
+                                Text(
+                                    label,
+                                    style = if (compact) MaterialTheme.typography.labelLarge else MaterialTheme.typography.headlineSmall,
+                                    color = scheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Clip,
+                                )
                             }
                         }
                         is Key.Fn -> {
@@ -226,11 +245,11 @@ internal fun CarKeyboard(mode: KeyboardMode, sink: KeyboardSink, submitIcon: Ima
                                         Text(sym, style = MaterialTheme.typography.labelLarge, color = fg, maxLines = 1)
                                     }
                                     FnKind.Shift -> if (persian && !symbols) {
-                                        Text(if (shift) "ابپ" else "آء", style = MaterialTheme.typography.labelLarge, color = fg, maxLines = 1)
+                                        Text(if (shift) "ابپ" else "آء", style = if (compact) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelLarge, color = fg, maxLines = 1)
                                     } else {
-                                        Icon(fnIcon(key.kind, submitIcon), null, tint = fg, modifier = Modifier.size(30.dp))
+                                        Icon(fnIcon(key.kind, submitIcon), null, tint = fg, modifier = Modifier.size(iconSz))
                                     }
-                                    else -> Icon(fnIcon(key.kind, submitIcon), null, tint = fg, modifier = Modifier.size(30.dp))
+                                    else -> Icon(fnIcon(key.kind, submitIcon), null, tint = fg, modifier = Modifier.size(iconSz))
                                 }
                             }
                         }
