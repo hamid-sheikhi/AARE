@@ -709,7 +709,9 @@ class ProjectionService : Service() {
         // An update or a restart took the screen-capture consent with the service: take it back now if
         // Android gives it without asking. Android may refuse the start from the background (a car
         // that isn't associated as a companion device, USB): then opening AARE takes it back.
-        net.prototux.aare.audio.CaptureConsentActivity.takeBackIfSilent(this, projection != null, "car connected")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            net.prototux.aare.audio.CaptureConsentActivity.takeBackIfSilent(this, projection != null, "car connected")
+        }
     }
 
     /**
