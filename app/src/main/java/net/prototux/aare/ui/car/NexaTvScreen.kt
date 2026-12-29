@@ -82,6 +82,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import kotlinx.coroutines.Dispatchers
@@ -95,6 +96,7 @@ import net.prototux.aare.host.templates.KeyboardSink
 import net.prototux.aare.media.Placeholder
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Built-in live IPTV player consuming Persian M3U playlists from itsyebekhe/nexa
@@ -125,6 +127,7 @@ private const val KEY_FAVORITES = "favorites"
 private const val KEY_LAST_URL = "last_url"
 private const val KEY_RIGHT_MARGIN_MODE = "right_margin_mode"
 private const val KEY_BOOST_MODE = "boost_mode"
+private const val KEY_CRASH_GUARD = "starting_url"
 private const val KEY_CACHE_PREFIX = "cache_"
 private const val FAVORITES_GROUP = "★ علاقه‌مندی"
 private const val ALL_GROUP = "همه"
@@ -176,6 +179,7 @@ internal fun NexaTvScreen(
     var videoAspect by remember { mutableFloatStateOf(16f / 9f) }
 
     val player = remember(context) { createNexaPlayer(context) }
+    val playerReleased = remember(player) { AtomicBoolean(false) }
     var loudnessEnhancer by remember { mutableStateOf<LoudnessEnhancer?>(null) }
     var audioSessionId by remember { mutableIntStateOf(C.AUDIO_SESSION_ID_UNSET) }
 
@@ -183,24 +187,50 @@ internal fun NexaTvScreen(
         prefs.edit().apply(block).apply()
     }
 
+    fun pickStartupChannel(parsed: List<NexaChannel>): NexaChannel {
+        val last = prefs.getString(KEY_LAST_URL, null)
+        val stuck = prefs.getString(KEY_CRASH_GUARD, null)
+        if (!stuck.isNullOrBlank() && stuck == last) {
+            DiagLog.add("nexa-tv: skipped channel that crashed last open ($stuck)")
+            savePref {
+                remove(KEY_CRASH_GUARD)
+                remove(KEY_LAST_URL)
+            }
+            return parsed.first()
+        }
+        return parsed.firstOrNull { it.url == last } ?: parsed.first()
+    }
+
     fun playChannel(ch: NexaChannel, forceReload: Boolean = false) {
+        if (playerReleased.get()) return
         if (!forceReload && activeChannel?.url == ch.url && streamError == null) {
-            player.playWhenReady = !pausedForDriving
+            runCatching { player.playWhenReady = !pausedForDriving }
             return
         }
         activeChannel = ch
         streamError = null
         isBuffering = !pausedForDriving
-        savePref { putString(KEY_LAST_URL, ch.url) }
-        val mime = if (ch.url.contains(".m3u8", ignoreCase = true)) MimeTypes.APPLICATION_M3U8 else null
-        val item = MediaItem.Builder()
-            .setUri(ch.url)
-            .apply { if (mime != null) setMimeType(mime) }
-            .build()
-        player.setMediaItem(item)
-        player.prepare()
-        player.playWhenReady = !pausedForDriving
-        DiagLog.add("nexa-tv: play ${ch.name} (${ch.url})")
+        savePref {
+            putString(KEY_LAST_URL, ch.url)
+            putString(KEY_CRASH_GUARD, ch.url)
+        }
+        runCatching {
+            val mime = if (ch.url.contains(".m3u8", ignoreCase = true)) MimeTypes.APPLICATION_M3U8 else null
+            val item = MediaItem.Builder()
+                .setUri(ch.url)
+                .apply { if (mime != null) setMimeType(mime) }
+                .build()
+            player.setMediaItem(item)
+            player.prepare()
+            player.playWhenReady = !pausedForDriving
+            DiagLog.add("nexa-tv: play ${ch.name} (${ch.url})")
+        }.onFailure { err ->
+            isBuffering = false
+            isPlaying = false
+            savePref { remove(KEY_CRASH_GUARD) }
+            streamError = "خطا در شروع پخش (${err.javaClass.simpleName})"
+            DiagLog.add("nexa-tv: playChannel error ${err.javaClass.simpleName}: ${err.message}")
+        }
     }
 
     fun loadPlaylist(targetPreset: NexaPreset, urlOverride: String? = null) {
@@ -215,12 +245,11 @@ internal fun NexaTvScreen(
         val cacheKey = KEY_CACHE_PREFIX + targetPreset.key
         val cached = prefs.getString(cacheKey, null)
         if (!cached.isNullOrBlank()) {
-            val parsed = parseM3uPlaylist(cached)
+            val parsed = runCatching { parseM3uPlaylist(cached) }.getOrDefault(emptyList())
             if (parsed.isNotEmpty()) {
                 channels = parsed
                 if (activeChannel == null) {
-                    val last = prefs.getString(KEY_LAST_URL, null)
-                    val match = parsed.firstOrNull { it.url == last } ?: parsed.first()
+                    val match = pickStartupChannel(parsed)
                     if (!pausedForDriving) playChannel(match) else activeChannel = match
                 }
             }
@@ -231,7 +260,7 @@ internal fun NexaTvScreen(
             val result = withContext(Dispatchers.IO) { fetchTextWithRedirects(url) }
             loading = false
             result.onSuccess { body ->
-                val parsed = parseM3uPlaylist(body)
+                val parsed = runCatching { parseM3uPlaylist(body) }.getOrDefault(emptyList())
                 if (parsed.isEmpty()) {
                     loadError = "کانالی در این فایل .m3u پیدا نشد"
                 } else {
@@ -239,9 +268,8 @@ internal fun NexaTvScreen(
                     loadError = null
                     savePref { putString(cacheKey, body) }
                     DiagLog.add("nexa-tv: loaded ${parsed.size} channels from ${targetPreset.key}")
-                    val last = prefs.getString(KEY_LAST_URL, null)
                     if (activeChannel == null) {
-                        val match = parsed.firstOrNull { it.url == last } ?: parsed.first()
+                        val match = pickStartupChannel(parsed)
                         if (!pausedForDriving) playChannel(match) else activeChannel = match
                     }
                 }
@@ -268,6 +296,7 @@ internal fun NexaTvScreen(
                 isBuffering = state == Player.STATE_BUFFERING
                 if (state == Player.STATE_READY) {
                     streamError = null
+                    savePref { remove(KEY_CRASH_GUARD) }
                 }
             }
 
@@ -282,6 +311,7 @@ internal fun NexaTvScreen(
             override fun onPlayerError(error: PlaybackException) {
                 isBuffering = false
                 isPlaying = false
+                savePref { remove(KEY_CRASH_GUARD) }
                 streamError = "پخش این شبکه ممکن نیست (${error.errorCodeName})"
                 DiagLog.add("nexa-tv: error ${error.errorCodeName}: ${error.message}")
             }
@@ -289,42 +319,52 @@ internal fun NexaTvScreen(
         player.addListener(listener)
         audioSessionId = player.audioSessionId
         onDispose {
+            playerReleased.set(true)
             runCatching { loudnessEnhancer?.release() }
             loudnessEnhancer = null
-            player.removeListener(listener)
-            player.release()
+            runCatching { player.removeListener(listener) }
+            runCatching { player.release() }
         }
     }
 
     LaunchedEffect(presetKey) {
+        DiagLog.add("nexa-tv: open preset=${preset.key} driving=$driving")
         selectedGroup = ALL_GROUP
         loadPlaylist(preset)
     }
 
+    // Never allocate native LoudnessEnhancer at 0dB: Samsung Android 9 libaudioeffect can crash natively.
     LaunchedEffect(audioSessionId, boostDb) {
-        if (audioSessionId == C.AUDIO_SESSION_ID_UNSET || audioSessionId <= 0) return@LaunchedEffect
+        if (boostDb <= 0 || audioSessionId == C.AUDIO_SESSION_ID_UNSET || audioSessionId <= 0 || playerReleased.get()) {
+            runCatching { loudnessEnhancer?.release() }
+            loudnessEnhancer = null
+            return@LaunchedEffect
+        }
         val enh = runCatching {
             loudnessEnhancer?.release()
             LoudnessEnhancer(audioSessionId).apply {
                 setTargetGain(boostDb * 100)
-                enabled = boostDb > 0
+                enabled = true
             }
+        }.onFailure {
+            DiagLog.add("nexa-tv: loudness enhancer skipped: ${it.javaClass.simpleName}: ${it.message}")
         }.getOrNull()
         loudnessEnhancer = enh
     }
 
     LaunchedEffect(pausedForDriving) {
+        if (playerReleased.get()) return@LaunchedEffect
         if (pausedForDriving) {
-            player.playWhenReady = false
+            runCatching { player.playWhenReady = false }
             editTarget = NexaEditTarget.NONE
             fullScreen = false
         } else if (activeChannel != null && streamError == null) {
-            player.playWhenReady = true
+            runCatching { player.playWhenReady = true }
         }
     }
 
     LaunchedEffect(muted) {
-        player.volume = if (muted) 0f else 1f
+        if (!playerReleased.get()) runCatching { player.volume = if (muted) 0f else 1f }
     }
 
     // Auto-hide fullscreen controls after 5 seconds of active playback.
@@ -381,10 +421,16 @@ internal fun NexaTvScreen(
         val next = (boostMode + 1) % AUDIO_BOOST_DB.size
         boostMode = next
         savePref { putInt(KEY_BOOST_MODE, next) }
-        loudnessEnhancer?.let { enh ->
-            runCatching {
-                enh.setTargetGain(AUDIO_BOOST_DB[next] * 100)
-                enh.enabled = AUDIO_BOOST_DB[next] > 0
+        val db = AUDIO_BOOST_DB[next]
+        if (db <= 0) {
+            runCatching { loudnessEnhancer?.release() }
+            loudnessEnhancer = null
+        } else {
+            loudnessEnhancer?.let { enh ->
+                runCatching {
+                    enh.setTargetGain(db * 100)
+                    enh.enabled = true
+                }
             }
         }
     }
@@ -471,7 +517,7 @@ internal fun NexaTvScreen(
                     .carClickable(RectangleShape) { controlsVisible = !controlsVisible },
                 contentAlignment = Alignment.Center,
             ) {
-                NexaVideoSurface(player, videoAspect, Modifier.fillMaxSize())
+                NexaVideoSurface(player, playerReleased, videoAspect, Modifier.fillMaxSize())
                 NexaStatusOverlay(isBuffering, streamError, activeChannel) {
                     activeChannel?.let { playChannel(it, forceReload = true) }
                 }
@@ -978,7 +1024,7 @@ internal fun NexaTvScreen(
                                 )
                             }
                         } else {
-                            NexaVideoSurface(player, videoAspect, Modifier.fillMaxSize())
+                            NexaVideoSurface(player, playerReleased, videoAspect, Modifier.fillMaxSize())
                             NexaStatusOverlay(isBuffering, streamError, activeChannel) {
                                 activeChannel?.let { playChannel(it, forceReload = true) }
                             }
@@ -1230,6 +1276,7 @@ private fun NexaCircleButton(
 @Composable
 private fun NexaVideoSurface(
     player: ExoPlayer,
+    playerReleased: AtomicBoolean,
     videoAspect: Float,
     modifier: Modifier = Modifier,
 ) {
@@ -1244,14 +1291,27 @@ private fun NexaVideoSurface(
         AndroidView(
             factory = { ctx ->
                 TextureView(ctx).apply {
-                    player.setVideoTextureView(this)
+                    if (!playerReleased.get()) {
+                        runCatching {
+                            player.setVideoTextureView(this)
+                            tag = player
+                        }
+                    }
                 }
             },
             update = { view ->
-                player.setVideoTextureView(view)
+                if (!playerReleased.get() && view.tag !== player) {
+                    runCatching {
+                        player.setVideoTextureView(view)
+                        view.tag = player
+                    }
+                }
             },
             onRelease = { view ->
-                player.clearVideoTextureView(view)
+                view.tag = null
+                if (!playerReleased.get()) {
+                    runCatching { player.clearVideoTextureView(view) }
+                }
             },
             modifier = sizeMod,
         )
@@ -1311,18 +1371,21 @@ private fun NexaStatusOverlay(
 
 @OptIn(UnstableApi::class)
 private fun createNexaPlayer(context: Context): ExoPlayer {
+    val appCtx = context.applicationContext
     val httpFactory = DefaultHttpDataSource.Factory()
         .setUserAgent(NEXA_USER_AGENT)
         .setAllowCrossProtocolRedirects(true)
         .setConnectTimeoutMs(12_000)
         .setReadTimeoutMs(12_000)
-    val mediaSourceFactory = DefaultMediaSourceFactory(context)
+    val renderersFactory = DefaultRenderersFactory(appCtx)
+        .setEnableDecoderFallback(true)
+    val mediaSourceFactory = DefaultMediaSourceFactory(appCtx)
         .setDataSourceFactory(httpFactory)
     val attrs = AudioAttributes.Builder()
         .setUsage(C.USAGE_MEDIA)
         .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
         .build()
-    return ExoPlayer.Builder(context)
+    return ExoPlayer.Builder(appCtx, renderersFactory)
         .setMediaSourceFactory(mediaSourceFactory)
         .build()
         .apply {
