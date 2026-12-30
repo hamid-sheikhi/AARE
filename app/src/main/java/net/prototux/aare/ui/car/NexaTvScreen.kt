@@ -125,14 +125,14 @@ private const val KEY_PRESET = "preset"
 private const val KEY_CUSTOM_URL = "custom_url"
 private const val KEY_FAVORITES = "favorites"
 private const val KEY_LAST_URL = "last_url"
-private const val KEY_RIGHT_MARGIN_MODE = "right_margin_mode"
+private const val KEY_RIGHT_MARGIN_MODE = "right_margin_mode_v2"
 private const val KEY_BOOST_MODE = "boost_mode"
 private const val KEY_CRASH_GUARD = "starting_url"
 private const val KEY_CACHE_PREFIX = "cache_"
 private const val FAVORITES_GROUP = "★ علاقه‌مندی"
 private const val ALL_GROUP = "همه"
 
-private val RIGHT_MARGINS_DP = intArrayOf(0, 104, 156)
+private val RIGHT_MARGINS_DP = intArrayOf(0, 140, 176, 104)
 private val AUDIO_BOOST_DB = intArrayOf(0, 2, 4, 6)
 private const val NEXA_USER_AGENT = "Mozilla/5.0 (Linux; Android 9; AARE) AppleWebKit/537.36"
 
@@ -152,7 +152,7 @@ internal fun NexaTvScreen(
     val preset = NexaPreset.entries.firstOrNull { it.key == presetKey } ?: NexaPreset.SD
     var customUrl by remember { mutableStateOf(prefs.getString(KEY_CUSTOM_URL, "") ?: "") }
     var favorites by remember { mutableStateOf(prefs.getStringSet(KEY_FAVORITES, emptySet())?.toSet() ?: emptySet()) }
-    // Default mode 1 = 104.dp clearance for TF790 built-in right taskbar (cycles 104 -> 156 -> 0).
+    // Default mode 1 = 140.dp clearance for TF790 floating right taskbar (cycles 140 -> 176 -> 104 -> 0).
     var rightMarginMode by remember { mutableIntStateOf(prefs.getInt(KEY_RIGHT_MARGIN_MODE, 1).coerceIn(0, RIGHT_MARGINS_DP.lastIndex)) }
     val rightMarginDp = RIGHT_MARGINS_DP[rightMarginMode]
     // Default 0dB for clean original audio (optional +2/+4/+6dB LoudnessEnhancer pill if a stream is very quiet).
@@ -209,6 +209,14 @@ internal fun NexaTvScreen(
         }
         activeChannel = ch
         streamError = null
+        if (ch.url.contains(".mpd", ignoreCase = true)) {
+            isBuffering = false
+            isPlaying = false
+            savePref { remove(KEY_CRASH_GUARD) }
+            streamError = "این شبکه با فرمت DASH (.mpd) است و پشتیبانی نمی‌شود"
+            DiagLog.add("nexa-tv: skipped unsupported DASH stream ${ch.name} (${ch.url})")
+            return
+        }
         isBuffering = !pausedForDriving
         savePref {
             putString(KEY_LAST_URL, ch.url)
@@ -634,7 +642,7 @@ internal fun NexaTvScreen(
                         .padding(6.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Column(Modifier.weight(0.40f).fillMaxHeight()) {
+                    Column(Modifier.weight(0.38f).fillMaxHeight()) {
                         Row(
                             Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
@@ -665,7 +673,7 @@ internal fun NexaTvScreen(
                                     },
                                     color = if (activeText.isEmpty()) MaterialTheme.colorScheme.onSurfaceVariant
                                     else MaterialTheme.colorScheme.onSurface,
-                                    fontSize = 11.5.sp,
+                                    fontSize = 13.sp,
                                     maxLines = 1,
                                     overflow = TextOverflow.Clip,
                                     modifier = Modifier.weight(1f),
@@ -754,8 +762,8 @@ internal fun NexaTvScreen(
                                         Text(
                                             ch.name,
                                             color = MaterialTheme.colorScheme.onSurface,
-                                            fontSize = 10.5.sp,
-                                            lineHeight = 13.sp,
+                                            fontSize = 13.sp,
+                                            lineHeight = 16.sp,
                                             fontWeight = FontWeight.Medium,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
@@ -763,8 +771,8 @@ internal fun NexaTvScreen(
                                         Text(
                                             if (ch.group.isNotBlank()) "${ch.group} • $hostLabel" else hostLabel,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            fontSize = 8.5.sp,
-                                            lineHeight = 11.sp,
+                                            fontSize = 10.5.sp,
+                                            lineHeight = 13.sp,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                         )
@@ -775,7 +783,7 @@ internal fun NexaTvScreen(
                     }
 
                     Column(
-                        Modifier.weight(0.60f).fillMaxHeight(),
+                        Modifier.weight(0.62f).fillMaxHeight().padding(end = 6.dp),
                         verticalArrangement = Arrangement.Bottom,
                     ) {
                         val sink = object : KeyboardSink {
@@ -817,36 +825,36 @@ internal fun NexaTvScreen(
                     }
                 }
             } else Row(Modifier.weight(1f).fillMaxWidth()) {
-                // Left: compact narrow channel list (28%) so the video preview gets 72% width.
+                // Left: balanced readable channel list (32%) so the video preview stays large (68%).
                 Column(
                     Modifier
-                        .weight(0.28f)
+                        .weight(0.32f)
                         .fillMaxHeight()
                         .background(MaterialTheme.colorScheme.surfaceContainerLow),
                 ) {
                     Row(
                         Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 5.dp, vertical = 4.dp)
-                            .height(32.dp)
+                            .padding(horizontal = 6.dp, vertical = 5.dp)
+                            .height(36.dp)
                             .clip(RoundedCornerShape(8.dp))
                             .background(MaterialTheme.colorScheme.surfaceContainerHigh)
                             .carClickable(RoundedCornerShape(8.dp)) { editTarget = NexaEditTarget.SEARCH }
-                            .padding(horizontal = 8.dp),
+                            .padding(horizontal = 9.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Icon(
                             Icons.Rounded.Search,
                             contentDescription = "جستجو",
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(15.dp),
+                            modifier = Modifier.size(17.dp),
                         )
-                        Spacer(Modifier.width(5.dp))
+                        Spacer(Modifier.width(6.dp))
                         Text(
                             if (searchQuery.isEmpty()) "جستجو..." else searchQuery,
                             color = if (searchQuery.isEmpty()) MaterialTheme.colorScheme.onSurfaceVariant
                             else MaterialTheme.colorScheme.onSurface,
-                            fontSize = 10.sp,
+                            fontSize = 12.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f),
@@ -886,11 +894,11 @@ internal fun NexaTvScreen(
                                         else MaterialTheme.colorScheme.surfaceContainerHigh,
                                     )
                                     .carClickable(RoundedCornerShape(6.dp)) { selectedGroup = g }
-                                    .padding(horizontal = 7.dp, vertical = 3.dp),
+                                    .padding(horizontal = 9.dp, vertical = 5.dp),
                             ) {
                                 Text(
                                     g,
-                                    fontSize = 9.sp,
+                                    fontSize = 11.sp,
                                     color = if (selected) MaterialTheme.colorScheme.onPrimary
                                     else MaterialTheme.colorScheme.onSurface,
                                     maxLines = 1,
@@ -927,8 +935,8 @@ internal fun NexaTvScreen(
                         }
                         else -> LazyColumn(
                             Modifier.fillMaxSize(),
-                            contentPadding = PaddingValues(horizontal = 5.dp, vertical = 4.dp),
-                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 5.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             itemsIndexed(filtered, key = { idx, ch -> "${idx}_${ch.url}" }) { _, ch ->
                                 val selected = activeChannel?.url == ch.url
@@ -936,7 +944,7 @@ internal fun NexaTvScreen(
                                 Row(
                                     Modifier
                                         .fillMaxWidth()
-                                        .clip(RoundedCornerShape(7.dp))
+                                        .clip(RoundedCornerShape(8.dp))
                                         .background(
                                             if (selected) MaterialTheme.colorScheme.primaryContainer
                                             else MaterialTheme.colorScheme.surfaceContainer,
@@ -945,22 +953,22 @@ internal fun NexaTvScreen(
                                             if (selected) Modifier.border(
                                                 1.dp,
                                                 MaterialTheme.colorScheme.primary,
-                                                RoundedCornerShape(7.dp),
+                                                RoundedCornerShape(8.dp),
                                             ) else Modifier,
                                         )
-                                        .carClickable(RoundedCornerShape(7.dp)) {
+                                        .carClickable(RoundedCornerShape(8.dp)) {
                                             editTarget = NexaEditTarget.NONE
                                             playChannel(ch, forceReload = true)
                                         }
-                                        .padding(horizontal = 7.dp, vertical = 4.dp),
+                                        .padding(horizontal = 8.dp, vertical = 6.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     Column(Modifier.weight(1f)) {
                                         Text(
                                             ch.name,
-                                            fontSize = 10.5.sp,
-                                            lineHeight = 13.sp,
-                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                            fontSize = 13.5.sp,
+                                            lineHeight = 17.sp,
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                                             color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer
                                             else MaterialTheme.colorScheme.onSurface,
                                             maxLines = 1,
@@ -969,9 +977,9 @@ internal fun NexaTvScreen(
                                         if (ch.group.isNotBlank()) {
                                             Text(
                                                 ch.group,
-                                                fontSize = 8.5.sp,
-                                                lineHeight = 10.sp,
-                                                color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.72f)
+                                                fontSize = 11.sp,
+                                                lineHeight = 14.sp,
+                                                color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.75f)
                                                 else MaterialTheme.colorScheme.onSurfaceVariant,
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis,
@@ -983,7 +991,7 @@ internal fun NexaTvScreen(
                                         contentDescription = "علاقه‌مندی",
                                         tint = if (fav) Color(0xFFFFC107) else MaterialTheme.colorScheme.onSurfaceVariant,
                                         modifier = Modifier
-                                            .size(22.dp)
+                                            .size(26.dp)
                                             .clip(CircleShape)
                                             .carClickable(CircleShape) { toggleFavorite(ch) }
                                             .padding(3.dp),
@@ -994,8 +1002,8 @@ internal fun NexaTvScreen(
                     }
                 }
 
-                // Right: enlarged live video preview (72%) + compact transport controls
-                Column(Modifier.weight(0.72f).fillMaxHeight().background(Color.Black)) {
+                // Right: large live video preview (68%) + compact transport controls
+                Column(Modifier.weight(0.68f).fillMaxHeight().background(Color.Black)) {
                     Box(
                         Modifier
                             .weight(1f)
@@ -1446,7 +1454,9 @@ internal fun parseM3uPlaylist(text: String): List<NexaChannel> {
             pendingGroup = attrs["group-title"].orEmpty().ifBlank { "عمومی" }
             pendingLogo = attrs["tvg-logo"]?.takeIf { it.startsWith("http") }
         } else if (!line.startsWith("#")) {
-            if (line.startsWith("http://", ignoreCase = true) || line.startsWith("https://", ignoreCase = true)) {
+            val isHttp = line.startsWith("http://", ignoreCase = true) || line.startsWith("https://", ignoreCase = true)
+            val isDash = line.contains(".mpd", ignoreCase = true)
+            if (isHttp && !isDash) {
                 val name = pendingName?.takeIf { it.isNotBlank() } ?: line.substringAfterLast('/').substringBefore('?').ifBlank { "Channel ${out.size + 1}" }
                 out.add(
                     NexaChannel(
