@@ -1,7 +1,6 @@
 package net.prototux.aare.ui.car
 
 import android.content.Context
-import android.media.audiofx.LoudnessEnhancer
 import android.view.TextureView
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
@@ -80,10 +79,14 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
+import androidx.media3.common.audio.AudioProcessor
+import androidx.media3.common.audio.BaseAudioProcessor
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -93,15 +96,27 @@ import net.prototux.aare.DiagLog
 import net.prototux.aare.host.templates.CarKeyboard
 import net.prototux.aare.host.templates.KeyboardMode
 import net.prototux.aare.host.templates.KeyboardSink
-import net.prototux.aare.media.Placeholder
 import java.net.HttpURLConnection
 import java.net.URL
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.exp
+import kotlin.math.pow
+import kotlin.math.sin
+import kotlin.math.tanh
 
 /**
  * Built-in live IPTV player consuming Persian M3U playlists from itsyebekhe/nexa
  * (or any user-supplied .m3u URL). Uses AARE's existing Media3 ExoPlayer + HLS
  * dependencies and TextureView for safe compositing on Android 9 VirtualDisplay.
+ *
+ * Includes a crash-free pure-Kotlin PCM clarity processor (anti-hall M/S tightening,
+ * dynamic de-esser for sibilance, muddy-band cut, hiss roll-off, gentle noise-floor
+ * expander, and soft limiter) instead of native LoudnessEnhancer.
  *
  * Paused while driving, matching BrowserScreen and MediaVideoScreen.
  */
@@ -113,11 +128,64 @@ internal data class NexaChannel(
     val logo: String? = null,
 )
 
-private enum class NexaPreset(val key: String, val label: String, val url: String) {
-    SD("sd", "SD", "https://raw.githubusercontent.com/itsyebekhe/nexa/main/playlist_sd.m3u"),
-    HD("hd", "HD", "https://raw.githubusercontent.com/itsyebekhe/nexa/main/playlist_hd.m3u"),
-    ALL("all", "همه", "https://raw.githubusercontent.com/itsyebekhe/nexa/main/playlist.m3u"),
-    CUSTOM("custom", "لینک", ""),
+private enum class NexaPreset(
+    val key: String,
+    val label: String,
+    val url: String,
+    val maxWidth: Int = 0,
+    val maxHeight: Int = 0,
+    val maxBitrate: Int = Int.MAX_VALUE,
+    val maxFrameRate: Int = 0,
+) {
+    Q360(
+        key = "360",
+        label = "360p",
+        url = "https://raw.githubusercontent.com/itsyebekhe/nexa/main/playlist_sd.m3u",
+        maxWidth = 640,
+        maxHeight = 360,
+        maxBitrate = 700_000,
+        maxFrameRate = 30,
+    ),
+    Q480(
+        key = "480",
+        label = "480p",
+        url = "https://raw.githubusercontent.com/itsyebekhe/nexa/main/playlist_sd.m3u",
+        maxWidth = 854,
+        maxHeight = 480,
+        maxBitrate = 1_350_000,
+        maxFrameRate = 30,
+    ),
+    SD(
+        key = "sd",
+        label = "SD",
+        url = "https://raw.githubusercontent.com/itsyebekhe/nexa/main/playlist_sd.m3u",
+    ),
+    HD(
+        key = "hd",
+        label = "HD",
+        url = "https://raw.githubusercontent.com/itsyebekhe/nexa/main/playlist_hd.m3u",
+    ),
+    ALL(
+        key = "all",
+        label = "همه",
+        url = "https://raw.githubusercontent.com/itsyebekhe/nexa/main/playlist.m3u",
+    ),
+    CUSTOM(
+        key = "custom",
+        label = "لینک",
+        url = "",
+    ),
+}
+
+private enum class NexaAudioMode(
+    val key: String,
+    val label: String,
+    val cleanDsp: Boolean,
+    val gainLinear: Float,
+) {
+    CLEAN("clean", "شفاف", true, 1.0f),
+    CLEAN_BOOST("clean_boost", "شفاف+", true, 1.32f), // ~ +2.4 dB through soft limiter
+    ORIGINAL("original", "اصل", false, 1.0f),
 }
 
 private const val NEXA_PREFS = "aare_nexa_tv"
@@ -125,15 +193,14 @@ private const val KEY_PRESET = "preset"
 private const val KEY_CUSTOM_URL = "custom_url"
 private const val KEY_FAVORITES = "favorites"
 private const val KEY_LAST_URL = "last_url"
-private const val KEY_RIGHT_MARGIN_MODE = "right_margin_mode_v2"
-private const val KEY_BOOST_MODE = "boost_mode"
+private const val KEY_RIGHT_MARGIN_MODE = "right_margin_mode"
+private const val KEY_AUDIO_MODE = "audio_mode"
 private const val KEY_CRASH_GUARD = "starting_url"
 private const val KEY_CACHE_PREFIX = "cache_"
 private const val FAVORITES_GROUP = "★ علاقه‌مندی"
 private const val ALL_GROUP = "همه"
 
-private val RIGHT_MARGINS_DP = intArrayOf(0, 140, 176, 104)
-private val AUDIO_BOOST_DB = intArrayOf(0, 2, 4, 6)
+private val RIGHT_MARGINS_DP = intArrayOf(0, 104, 156)
 private const val NEXA_USER_AGENT = "Mozilla/5.0 (Linux; Android 9; AARE) AppleWebKit/537.36"
 
 private enum class NexaEditTarget { NONE, SEARCH, CUSTOM_URL }
@@ -150,14 +217,15 @@ internal fun NexaTvScreen(
 
     var presetKey by remember { mutableStateOf(prefs.getString(KEY_PRESET, NexaPreset.SD.key) ?: NexaPreset.SD.key) }
     val preset = NexaPreset.entries.firstOrNull { it.key == presetKey } ?: NexaPreset.SD
+    var loadedPlaylistUrl by remember { mutableStateOf<String?>(null) }
     var customUrl by remember { mutableStateOf(prefs.getString(KEY_CUSTOM_URL, "") ?: "") }
     var favorites by remember { mutableStateOf(prefs.getStringSet(KEY_FAVORITES, emptySet())?.toSet() ?: emptySet()) }
-    // Default mode 1 = 140.dp clearance for TF790 floating right taskbar (cycles 140 -> 176 -> 104 -> 0).
+    // Default mode 1 = 104.dp clearance for TF790 built-in right taskbar (cycles 104 -> 156 -> 0).
     var rightMarginMode by remember { mutableIntStateOf(prefs.getInt(KEY_RIGHT_MARGIN_MODE, 1).coerceIn(0, RIGHT_MARGINS_DP.lastIndex)) }
     val rightMarginDp = RIGHT_MARGINS_DP[rightMarginMode]
-    // Default 0dB for clean original audio (optional +2/+4/+6dB LoudnessEnhancer pill if a stream is very quiet).
-    var boostMode by remember { mutableIntStateOf(prefs.getInt(KEY_BOOST_MODE, 0).coerceIn(0, AUDIO_BOOST_DB.lastIndex)) }
-    val boostDb = AUDIO_BOOST_DB[boostMode]
+    // Default "شفاف" (clean DSP: anti-hall M/S tightening + dynamic de-esser + mud cut + hiss roll-off + soft limiter).
+    var audioModeKey by remember { mutableStateOf(prefs.getString(KEY_AUDIO_MODE, NexaAudioMode.CLEAN.key) ?: NexaAudioMode.CLEAN.key) }
+    val audioMode = NexaAudioMode.entries.firstOrNull { it.key == audioModeKey } ?: NexaAudioMode.CLEAN
     var passengerAllowed by remember { mutableStateOf(false) }
     val pausedForDriving = driving && !passengerAllowed
 
@@ -178,10 +246,13 @@ internal fun NexaTvScreen(
     var streamError by remember { mutableStateOf<String?>(null) }
     var videoAspect by remember { mutableFloatStateOf(16f / 9f) }
 
-    val player = remember(context) { createNexaPlayer(context) }
+    val cleanProcessor = remember {
+        NexaCleanAudioProcessor().apply {
+            configureMode(enabled = audioMode.cleanDsp, gain = audioMode.gainLinear)
+        }
+    }
+    val player = remember(context) { createNexaPlayer(context, cleanProcessor, preset) }
     val playerReleased = remember(player) { AtomicBoolean(false) }
-    var loudnessEnhancer by remember { mutableStateOf<LoudnessEnhancer?>(null) }
-    var audioSessionId by remember { mutableIntStateOf(C.AUDIO_SESSION_ID_UNSET) }
 
     fun savePref(block: android.content.SharedPreferences.Editor.() -> Unit) {
         prefs.edit().apply(block).apply()
@@ -209,14 +280,6 @@ internal fun NexaTvScreen(
         }
         activeChannel = ch
         streamError = null
-        if (ch.url.contains(".mpd", ignoreCase = true)) {
-            isBuffering = false
-            isPlaying = false
-            savePref { remove(KEY_CRASH_GUARD) }
-            streamError = "این شبکه با فرمت DASH (.mpd) است و پشتیبانی نمی‌شود"
-            DiagLog.add("nexa-tv: skipped unsupported DASH stream ${ch.name} (${ch.url})")
-            return
-        }
         isBuffering = !pausedForDriving
         savePref {
             putString(KEY_LAST_URL, ch.url)
@@ -231,7 +294,7 @@ internal fun NexaTvScreen(
             player.setMediaItem(item)
             player.prepare()
             player.playWhenReady = !pausedForDriving
-            DiagLog.add("nexa-tv: play ${ch.name} (${ch.url})")
+            DiagLog.add("nexa-tv: play ${ch.name} (${ch.url}) preset=${preset.key}")
         }.onFailure { err ->
             isBuffering = false
             isPlaying = false
@@ -241,21 +304,28 @@ internal fun NexaTvScreen(
         }
     }
 
+    fun cacheKeyFor(targetPreset: NexaPreset): String {
+        val sharedSd = targetPreset.url.endsWith("playlist_sd.m3u")
+        return KEY_CACHE_PREFIX + if (sharedSd) "sd" else targetPreset.key
+    }
+
     fun loadPlaylist(targetPreset: NexaPreset, urlOverride: String? = null) {
         val url = (urlOverride ?: if (targetPreset == NexaPreset.CUSTOM) customUrl else targetPreset.url).trim()
         if (url.isBlank()) {
             channels = emptyList()
+            loadedPlaylistUrl = null
             loadError = "لینک لیست .m3u را وارد کنید"
             editTarget = NexaEditTarget.CUSTOM_URL
             urlDraft = customUrl
             return
         }
-        val cacheKey = KEY_CACHE_PREFIX + targetPreset.key
+        val cacheKey = cacheKeyFor(targetPreset)
         val cached = prefs.getString(cacheKey, null)
         if (!cached.isNullOrBlank()) {
             val parsed = runCatching { parseM3uPlaylist(cached) }.getOrDefault(emptyList())
             if (parsed.isNotEmpty()) {
                 channels = parsed
+                loadedPlaylistUrl = url
                 if (activeChannel == null) {
                     val match = pickStartupChannel(parsed)
                     if (!pausedForDriving) playChannel(match) else activeChannel = match
@@ -273,6 +343,7 @@ internal fun NexaTvScreen(
                     loadError = "کانالی در این فایل .m3u پیدا نشد"
                 } else {
                     channels = parsed
+                    loadedPlaylistUrl = url
                     loadError = null
                     savePref { putString(cacheKey, body) }
                     DiagLog.add("nexa-tv: loaded ${parsed.size} channels from ${targetPreset.key}")
@@ -296,10 +367,6 @@ internal fun NexaTvScreen(
                 isPlaying = playing
             }
 
-            override fun onAudioSessionIdChanged(sessionId: Int) {
-                audioSessionId = sessionId
-            }
-
             override fun onPlaybackStateChanged(state: Int) {
                 isBuffering = state == Player.STATE_BUFFERING
                 if (state == Player.STATE_READY) {
@@ -313,6 +380,7 @@ internal fun NexaTvScreen(
                     val par = if (videoSize.pixelWidthHeightRatio > 0f) videoSize.pixelWidthHeightRatio else 1f
                     val ratio = (videoSize.width * par) / videoSize.height.toFloat()
                     if (ratio in 0.4f..4.0f) videoAspect = ratio
+                    DiagLog.add("nexa-tv: video ${videoSize.width}x${videoSize.height} (preset=${preset.key})")
                 }
             }
 
@@ -325,39 +393,29 @@ internal fun NexaTvScreen(
             }
         }
         player.addListener(listener)
-        audioSessionId = player.audioSessionId
         onDispose {
             playerReleased.set(true)
-            runCatching { loudnessEnhancer?.release() }
-            loudnessEnhancer = null
             runCatching { player.removeListener(listener) }
             runCatching { player.release() }
         }
     }
 
     LaunchedEffect(presetKey) {
-        DiagLog.add("nexa-tv: open preset=${preset.key} driving=$driving")
-        selectedGroup = ALL_GROUP
-        loadPlaylist(preset)
+        if (!playerReleased.get()) {
+            applyQualityPreset(player, preset)
+        }
+        val targetUrl = if (preset == NexaPreset.CUSTOM) customUrl.trim() else preset.url
+        val alreadyLoadedSamePlaylist = targetUrl.isNotBlank() && targetUrl == loadedPlaylistUrl && channels.isNotEmpty()
+        DiagLog.add("nexa-tv: open preset=${preset.key} driving=$driving reuseList=$alreadyLoadedSamePlaylist")
+        if (!alreadyLoadedSamePlaylist) {
+            selectedGroup = ALL_GROUP
+            loadPlaylist(preset)
+        }
     }
 
-    // Never allocate native LoudnessEnhancer at 0dB: Samsung Android 9 libaudioeffect can crash natively.
-    LaunchedEffect(audioSessionId, boostDb) {
-        if (boostDb <= 0 || audioSessionId == C.AUDIO_SESSION_ID_UNSET || audioSessionId <= 0 || playerReleased.get()) {
-            runCatching { loudnessEnhancer?.release() }
-            loudnessEnhancer = null
-            return@LaunchedEffect
-        }
-        val enh = runCatching {
-            loudnessEnhancer?.release()
-            LoudnessEnhancer(audioSessionId).apply {
-                setTargetGain(boostDb * 100)
-                enabled = true
-            }
-        }.onFailure {
-            DiagLog.add("nexa-tv: loudness enhancer skipped: ${it.javaClass.simpleName}: ${it.message}")
-        }.getOrNull()
-        loudnessEnhancer = enh
+    LaunchedEffect(audioModeKey) {
+        cleanProcessor.configureMode(enabled = audioMode.cleanDsp, gain = audioMode.gainLinear)
+        DiagLog.add("nexa-tv: audio mode=${audioMode.key} dsp=${audioMode.cleanDsp} gain=${audioMode.gainLinear}")
     }
 
     LaunchedEffect(pausedForDriving) {
@@ -425,22 +483,12 @@ internal fun NexaTvScreen(
         savePref { putInt(KEY_RIGHT_MARGIN_MODE, next) }
     }
 
-    fun cycleBoost() {
-        val next = (boostMode + 1) % AUDIO_BOOST_DB.size
-        boostMode = next
-        savePref { putInt(KEY_BOOST_MODE, next) }
-        val db = AUDIO_BOOST_DB[next]
-        if (db <= 0) {
-            runCatching { loudnessEnhancer?.release() }
-            loudnessEnhancer = null
-        } else {
-            loudnessEnhancer?.let { enh ->
-                runCatching {
-                    enh.setTargetGain(db * 100)
-                    enh.enabled = true
-                }
-            }
-        }
+    fun cycleAudioMode() {
+        val entries = NexaAudioMode.entries
+        val idx = entries.indexOfFirst { it.key == audioModeKey }.coerceAtLeast(0)
+        val next = entries[(idx + 1) % entries.size]
+        audioModeKey = next.key
+        savePref { putString(KEY_AUDIO_MODE, next.key) }
     }
 
     BackHandler {
@@ -462,14 +510,14 @@ internal fun NexaTvScreen(
                 NexaTopBar(
                     preset = preset,
                     rightMarginDp = rightMarginDp,
-                    boostDb = boostDb,
+                    audioMode = audioMode,
                     driving = driving,
                     passengerUnlocked = false,
                     loading = false,
                     onSelectPreset = {},
                     onRefresh = {},
                     onCycleMargin = ::cycleRightMargin,
-                    onCycleBoost = ::cycleBoost,
+                    onCycleAudioMode = ::cycleAudioMode,
                     onTogglePassenger = { passengerAllowed = true },
                     onClose = onClose,
                 )
@@ -567,7 +615,8 @@ internal fun NexaTvScreen(
                             Text(
                                 if (rightMarginDp > 0) "◄ ${rightMarginDp}dp" else "► 0dp",
                                 color = Color.White.copy(alpha = 0.9f),
-                                style = MaterialTheme.typography.labelMedium,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(8.dp))
                                     .background(Color.White.copy(alpha = 0.16f))
@@ -607,7 +656,7 @@ internal fun NexaTvScreen(
             NexaTopBar(
                 preset = preset,
                 rightMarginDp = rightMarginDp,
-                boostDb = boostDb,
+                audioMode = audioMode,
                 driving = driving,
                 passengerUnlocked = passengerAllowed,
                 loading = loading,
@@ -623,7 +672,7 @@ internal fun NexaTvScreen(
                 },
                 onRefresh = { loadPlaylist(preset) },
                 onCycleMargin = ::cycleRightMargin,
-                onCycleBoost = ::cycleBoost,
+                onCycleAudioMode = ::cycleAudioMode,
                 onTogglePassenger = { passengerAllowed = !passengerAllowed },
                 onClose = onClose,
             )
@@ -642,7 +691,7 @@ internal fun NexaTvScreen(
                         .padding(6.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Column(Modifier.weight(0.38f).fillMaxHeight()) {
+                    Column(Modifier.weight(0.40f).fillMaxHeight()) {
                         Row(
                             Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
@@ -673,7 +722,7 @@ internal fun NexaTvScreen(
                                     },
                                     color = if (activeText.isEmpty()) MaterialTheme.colorScheme.onSurfaceVariant
                                     else MaterialTheme.colorScheme.onSurface,
-                                    fontSize = 13.sp,
+                                    fontSize = 11.5.sp,
                                     maxLines = 1,
                                     overflow = TextOverflow.Clip,
                                     modifier = Modifier.weight(1f),
@@ -736,7 +785,7 @@ internal fun NexaTvScreen(
                             Text(
                                 "شبکه‌ای پیدا نشد",
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                fontSize = 10.5.sp,
+                                fontSize = 11.5.sp,
                                 modifier = Modifier.padding(8.dp),
                             )
                         } else {
@@ -762,8 +811,8 @@ internal fun NexaTvScreen(
                                         Text(
                                             ch.name,
                                             color = MaterialTheme.colorScheme.onSurface,
-                                            fontSize = 13.sp,
-                                            lineHeight = 16.sp,
+                                            fontSize = 11.5.sp,
+                                            lineHeight = 14.5.sp,
                                             fontWeight = FontWeight.Medium,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
@@ -771,8 +820,8 @@ internal fun NexaTvScreen(
                                         Text(
                                             if (ch.group.isNotBlank()) "${ch.group} • $hostLabel" else hostLabel,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            fontSize = 10.5.sp,
-                                            lineHeight = 13.sp,
+                                            fontSize = 9.5.sp,
+                                            lineHeight = 12.sp,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                         )
@@ -783,7 +832,7 @@ internal fun NexaTvScreen(
                     }
 
                     Column(
-                        Modifier.weight(0.62f).fillMaxHeight().padding(end = 6.dp),
+                        Modifier.weight(0.60f).fillMaxHeight(),
                         verticalArrangement = Arrangement.Bottom,
                     ) {
                         val sink = object : KeyboardSink {
@@ -825,36 +874,36 @@ internal fun NexaTvScreen(
                     }
                 }
             } else Row(Modifier.weight(1f).fillMaxWidth()) {
-                // Left: balanced readable channel list (32%) so the video preview stays large (68%).
+                // Left: compact narrow channel list (28%) so the video preview gets 72% width.
                 Column(
                     Modifier
-                        .weight(0.32f)
+                        .weight(0.28f)
                         .fillMaxHeight()
                         .background(MaterialTheme.colorScheme.surfaceContainerLow),
                 ) {
                     Row(
                         Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 6.dp, vertical = 5.dp)
-                            .height(36.dp)
+                            .padding(horizontal = 5.dp, vertical = 4.dp)
+                            .height(32.dp)
                             .clip(RoundedCornerShape(8.dp))
                             .background(MaterialTheme.colorScheme.surfaceContainerHigh)
                             .carClickable(RoundedCornerShape(8.dp)) { editTarget = NexaEditTarget.SEARCH }
-                            .padding(horizontal = 9.dp),
+                            .padding(horizontal = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Icon(
                             Icons.Rounded.Search,
                             contentDescription = "جستجو",
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(17.dp),
+                            modifier = Modifier.size(15.dp),
                         )
-                        Spacer(Modifier.width(6.dp))
+                        Spacer(Modifier.width(5.dp))
                         Text(
                             if (searchQuery.isEmpty()) "جستجو..." else searchQuery,
                             color = if (searchQuery.isEmpty()) MaterialTheme.colorScheme.onSurfaceVariant
                             else MaterialTheme.colorScheme.onSurface,
-                            fontSize = 12.sp,
+                            fontSize = 10.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f),
@@ -894,11 +943,11 @@ internal fun NexaTvScreen(
                                         else MaterialTheme.colorScheme.surfaceContainerHigh,
                                     )
                                     .carClickable(RoundedCornerShape(6.dp)) { selectedGroup = g }
-                                    .padding(horizontal = 9.dp, vertical = 5.dp),
+                                    .padding(horizontal = 7.dp, vertical = 3.dp),
                             ) {
                                 Text(
                                     g,
-                                    fontSize = 11.sp,
+                                    fontSize = 9.sp,
                                     color = if (selected) MaterialTheme.colorScheme.onPrimary
                                     else MaterialTheme.colorScheme.onSurface,
                                     maxLines = 1,
@@ -935,8 +984,8 @@ internal fun NexaTvScreen(
                         }
                         else -> LazyColumn(
                             Modifier.fillMaxSize(),
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 5.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                            contentPadding = PaddingValues(horizontal = 5.dp, vertical = 4.dp),
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
                         ) {
                             itemsIndexed(filtered, key = { idx, ch -> "${idx}_${ch.url}" }) { _, ch ->
                                 val selected = activeChannel?.url == ch.url
@@ -944,7 +993,7 @@ internal fun NexaTvScreen(
                                 Row(
                                     Modifier
                                         .fillMaxWidth()
-                                        .clip(RoundedCornerShape(8.dp))
+                                        .clip(RoundedCornerShape(7.dp))
                                         .background(
                                             if (selected) MaterialTheme.colorScheme.primaryContainer
                                             else MaterialTheme.colorScheme.surfaceContainer,
@@ -953,22 +1002,22 @@ internal fun NexaTvScreen(
                                             if (selected) Modifier.border(
                                                 1.dp,
                                                 MaterialTheme.colorScheme.primary,
-                                                RoundedCornerShape(8.dp),
+                                                RoundedCornerShape(7.dp),
                                             ) else Modifier,
                                         )
-                                        .carClickable(RoundedCornerShape(8.dp)) {
+                                        .carClickable(RoundedCornerShape(7.dp)) {
                                             editTarget = NexaEditTarget.NONE
                                             playChannel(ch, forceReload = true)
                                         }
-                                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                                        .padding(horizontal = 7.dp, vertical = 5.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     Column(Modifier.weight(1f)) {
                                         Text(
                                             ch.name,
-                                            fontSize = 13.5.sp,
-                                            lineHeight = 17.sp,
-                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                            fontSize = 11.5.sp,
+                                            lineHeight = 14.5.sp,
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                                             color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer
                                             else MaterialTheme.colorScheme.onSurface,
                                             maxLines = 1,
@@ -977,9 +1026,9 @@ internal fun NexaTvScreen(
                                         if (ch.group.isNotBlank()) {
                                             Text(
                                                 ch.group,
-                                                fontSize = 11.sp,
-                                                lineHeight = 14.sp,
-                                                color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.75f)
+                                                fontSize = 9.5.sp,
+                                                lineHeight = 11.5.sp,
+                                                color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.72f)
                                                 else MaterialTheme.colorScheme.onSurfaceVariant,
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis,
@@ -991,7 +1040,7 @@ internal fun NexaTvScreen(
                                         contentDescription = "علاقه‌مندی",
                                         tint = if (fav) Color(0xFFFFC107) else MaterialTheme.colorScheme.onSurfaceVariant,
                                         modifier = Modifier
-                                            .size(26.dp)
+                                            .size(22.dp)
                                             .clip(CircleShape)
                                             .carClickable(CircleShape) { toggleFavorite(ch) }
                                             .padding(3.dp),
@@ -1002,8 +1051,8 @@ internal fun NexaTvScreen(
                     }
                 }
 
-                // Right: large live video preview (68%) + compact transport controls
-                Column(Modifier.weight(0.68f).fillMaxHeight().background(Color.Black)) {
+                // Right: enlarged live video preview (72%) + compact transport controls
+                Column(Modifier.weight(0.72f).fillMaxHeight().background(Color.Black)) {
                     Box(
                         Modifier
                             .weight(1f)
@@ -1060,8 +1109,6 @@ internal fun NexaTvScreen(
                     )
                 }
             }
-
-
         }
     }
 }
@@ -1070,14 +1117,14 @@ internal fun NexaTvScreen(
 private fun NexaTopBar(
     preset: NexaPreset,
     rightMarginDp: Int,
-    boostDb: Int,
+    audioMode: NexaAudioMode,
     driving: Boolean,
     passengerUnlocked: Boolean,
     loading: Boolean,
     onSelectPreset: (NexaPreset) -> Unit,
     onRefresh: () -> Unit,
     onCycleMargin: () -> Unit,
-    onCycleBoost: () -> Unit,
+    onCycleAudioMode: () -> Unit,
     onTogglePassenger: () -> Unit,
     onClose: () -> Unit,
 ) {
@@ -1102,72 +1149,94 @@ private fun NexaTopBar(
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
         )
-        Spacer(Modifier.weight(1f))
-        NexaPreset.entries.forEach { p ->
-            val selected = p == preset
-            Box(
-                Modifier
-                    .clip(RoundedCornerShape(7.dp))
-                    .background(
-                        if (selected) MaterialTheme.colorScheme.primary
-                        else MaterialTheme.colorScheme.surfaceContainerHigh,
-                    )
-                    .carClickable(RoundedCornerShape(7.dp)) { onSelectPreset(p) }
-                    .padding(horizontal = 7.dp, vertical = 4.dp),
+        // Horizontally scrollable pill strip so 13.sp labels + 360p/480p never wrap or clip on car screens.
+        Box(
+            Modifier.weight(1f),
+            contentAlignment = Alignment.CenterEnd,
+        ) {
+            Row(
+                Modifier.horizontalScroll(rememberScrollState()),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
+                NexaPreset.entries.forEach { p ->
+                    val selected = p == preset
+                    Box(
+                        Modifier
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(
+                                if (selected) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.surfaceContainerHigh,
+                            )
+                            .carClickable(RoundedCornerShape(7.dp)) { onSelectPreset(p) }
+                            .padding(horizontal = 8.dp, vertical = 5.dp),
+                    ) {
+                        Text(
+                            p.label,
+                            fontSize = 13.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                            color = if (selected) MaterialTheme.colorScheme.onPrimary
+                            else MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                        )
+                    }
+                }
                 Text(
-                    p.label,
-                    fontSize = 10.sp,
-                    color = if (selected) MaterialTheme.colorScheme.onPrimary
-                    else MaterialTheme.colorScheme.onSurface,
+                    when {
+                        passengerUnlocked -> "سرنشین ✓"
+                        driving -> "قفل حرکت"
+                        else -> "سرنشین"
+                    },
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
                     maxLines = 1,
+                    color = when {
+                        passengerUnlocked -> MaterialTheme.colorScheme.onTertiaryContainer
+                        driving -> MaterialTheme.colorScheme.onErrorContainer
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(
+                            when {
+                                passengerUnlocked -> MaterialTheme.colorScheme.tertiaryContainer
+                                driving -> MaterialTheme.colorScheme.errorContainer
+                                else -> MaterialTheme.colorScheme.surfaceContainerHigh
+                            },
+                        )
+                        .carClickable(RoundedCornerShape(7.dp), onClick = onTogglePassenger)
+                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                )
+                Text(
+                    audioMode.label,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    color = if (audioMode.cleanDsp) MaterialTheme.colorScheme.onSecondaryContainer
+                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(
+                            if (audioMode.cleanDsp) MaterialTheme.colorScheme.secondaryContainer
+                            else MaterialTheme.colorScheme.surfaceContainerHigh,
+                        )
+                        .carClickable(RoundedCornerShape(7.dp), onClick = onCycleAudioMode)
+                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                )
+                Text(
+                    if (rightMarginDp > 0) "◄ ${rightMarginDp}" else "► 0",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                        .carClickable(RoundedCornerShape(7.dp), onClick = onCycleMargin)
+                        .padding(horizontal = 8.dp, vertical = 5.dp),
                 )
             }
         }
-        Text(
-            when {
-                passengerUnlocked -> "سرنشین ✓"
-                driving -> "قفل حرکت"
-                else -> "سرنشین"
-            },
-            fontSize = 10.sp,
-            color = when {
-                passengerUnlocked -> MaterialTheme.colorScheme.onTertiaryContainer
-                driving -> MaterialTheme.colorScheme.onErrorContainer
-                else -> MaterialTheme.colorScheme.onSurfaceVariant
-            },
-            modifier = Modifier
-                .clip(RoundedCornerShape(7.dp))
-                .background(
-                    when {
-                        passengerUnlocked -> MaterialTheme.colorScheme.tertiaryContainer
-                        driving -> MaterialTheme.colorScheme.errorContainer
-                        else -> MaterialTheme.colorScheme.surfaceContainerHigh
-                    },
-                )
-                .carClickable(RoundedCornerShape(7.dp), onClick = onTogglePassenger)
-                .padding(horizontal = 7.dp, vertical = 4.dp),
-        )
-        Text(
-            if (boostDb > 0) "+${boostDb}dB" else "0dB",
-            fontSize = 10.sp,
-            color = if (boostDb > 0) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier
-                .clip(RoundedCornerShape(7.dp))
-                .background(if (boostDb > 0) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh)
-                .carClickable(RoundedCornerShape(7.dp), onClick = onCycleBoost)
-                .padding(horizontal = 7.dp, vertical = 4.dp),
-        )
-        Text(
-            if (rightMarginDp > 0) "◄ ${rightMarginDp}" else "► 0",
-            fontSize = 10.sp,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier
-                .clip(RoundedCornerShape(7.dp))
-                .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                .carClickable(RoundedCornerShape(7.dp), onClick = onCycleMargin)
-                .padding(horizontal = 7.dp, vertical = 4.dp),
-        )
         if (loading) {
             CircularProgressIndicator(Modifier.size(20.dp).padding(2.dp), strokeWidth = 2.dp)
         } else {
@@ -1203,7 +1272,7 @@ private fun NexaTransportBar(
         if (!fullScreen) {
             Text(
                 channel?.name ?: "—",
-                fontSize = 11.5.sp,
+                fontSize = 12.5.sp,
                 fontWeight = FontWeight.Medium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -1377,29 +1446,363 @@ private fun NexaStatusOverlay(
     }
 }
 
+private fun applyQualityPreset(player: ExoPlayer, preset: NexaPreset) {
+    runCatching {
+        val builder = player.trackSelectionParameters.buildUpon()
+        if (preset.maxWidth > 0 && preset.maxHeight > 0) {
+            builder
+                .setMaxVideoSize(preset.maxWidth, preset.maxHeight)
+                .setViewportSize(preset.maxWidth, preset.maxHeight, false)
+                .setMaxVideoBitrate(preset.maxBitrate)
+                .setMaxVideoFrameRate(preset.maxFrameRate)
+        } else {
+            builder
+                .clearVideoSizeConstraints()
+                .clearViewportSizeConstraints()
+                .setMaxVideoBitrate(Int.MAX_VALUE)
+                .setMaxVideoFrameRate(Int.MAX_VALUE)
+        }
+        player.trackSelectionParameters = builder.build()
+    }.onFailure {
+        DiagLog.add("nexa-tv: quality cap skipped: ${it.javaClass.simpleName}: ${it.message}")
+    }
+}
+
 @OptIn(UnstableApi::class)
-private fun createNexaPlayer(context: Context): ExoPlayer {
+private fun createNexaPlayer(
+    context: Context,
+    cleanProcessor: NexaCleanAudioProcessor,
+    initialPreset: NexaPreset,
+): ExoPlayer {
     val appCtx = context.applicationContext
     val httpFactory = DefaultHttpDataSource.Factory()
         .setUserAgent(NEXA_USER_AGENT)
         .setAllowCrossProtocolRedirects(true)
         .setConnectTimeoutMs(12_000)
         .setReadTimeoutMs(12_000)
-    val renderersFactory = DefaultRenderersFactory(appCtx)
-        .setEnableDecoderFallback(true)
+    val renderersFactory = object : DefaultRenderersFactory(appCtx) {
+        override fun buildAudioSink(
+            context: Context,
+            enableFloatOutput: Boolean,
+            enableAudioTrackPlaybackParams: Boolean,
+        ): AudioSink = DefaultAudioSink.Builder(context)
+            .setAudioProcessors(arrayOf(cleanProcessor))
+            // Keep 16-bit PCM so the pure-Kotlin clarity/de-esser processor always runs.
+            .setEnableFloatOutput(false)
+            .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+            .build()
+    }.setEnableDecoderFallback(true)
     val mediaSourceFactory = DefaultMediaSourceFactory(appCtx)
         .setDataSourceFactory(httpFactory)
+    // MUSIC + SPATIALIZATION_BEHAVIOR_NEVER prevents Samsung SoundAlive/Dolby hall reverb & harsh exciter.
     val attrs = AudioAttributes.Builder()
         .setUsage(C.USAGE_MEDIA)
-        .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+        .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
+        .setSpatializationBehavior(C.SPATIALIZATION_BEHAVIOR_NEVER)
         .build()
     return ExoPlayer.Builder(appCtx, renderersFactory)
         .setMediaSourceFactory(mediaSourceFactory)
         .build()
         .apply {
             setAudioAttributes(attrs, true)
+            applyQualityPreset(this, initialPreset)
             playWhenReady = true
         }
+}
+
+/**
+ * Pure-Kotlin 16-bit PCM audio clarity processor (zero native libaudioeffect risk on Android 9):
+ * 1. 75 Hz high-pass filter to remove sub-bass rumble & DC offset.
+ * 2. -2.5 dB peaking cut at 290 Hz to remove hollow/hall-like boxiness.
+ * 3. Mild Mid-Side tightening (side × 0.72) on stereo to dry up excessive ambient/reverb width.
+ * 4. +1.0 dB peaking lift at 1.9 kHz for vocal clarity without boosting sibilance.
+ * 5. Dynamic split-band de-esser above 4.8 kHz to tame harsh "س/ش" vocal spikes.
+ * 6. Gentle 13.8 kHz low-pass roll-off to reduce streaming hiss & aliasing.
+ * 7. Subtle downward noise expander below -52 dBFS + soft-knee limiter (-0.5 dBFS ceiling).
+ */
+@OptIn(UnstableApi::class)
+private class NexaCleanAudioProcessor : BaseAudioProcessor() {
+
+    @Volatile private var dspEnabled = true
+    @Volatile private var makeupGain = 1.0f
+
+    private var sampleRate = 48_000
+    private var channels = 2
+
+    // Filter coefficients
+    private var hpAlpha = 0.99f
+    private var sibAlpha = 0.55f
+    private var lpAlpha = 0.78f
+    private var sibAtk = 0.05f
+    private var sibRel = 0.002f
+    private var broadAtk = 0.02f
+    private var broadRel = 0.001f
+    private var gainAtk = 0.04f
+    private var gainRel = 0.003f
+    private var expAtk = 0.02f
+    private var expRel = 0.002f
+
+    // RBJ peaking biquads: mud cut (290 Hz) and mild vocal presence (1.9 kHz)
+    private var mudB0 = 1f; private var mudB1 = 0f; private var mudB2 = 0f; private var mudA1 = 0f; private var mudA2 = 0f
+    private var presB0 = 1f; private var presB1 = 0f; private var presB2 = 0f; private var presA1 = 0f; private var presA2 = 0f
+
+    // Per-channel state (up to stereo)
+    private val hpPrevX = FloatArray(2)
+    private val hpPrevY = FloatArray(2)
+    private val sibPrevX = FloatArray(2)
+    private val sibPrevY = FloatArray(2)
+    private val lpPrevY = FloatArray(2)
+    private val mudX1 = FloatArray(2); private val mudX2 = FloatArray(2)
+    private val mudY1 = FloatArray(2); private val mudY2 = FloatArray(2)
+    private val presX1 = FloatArray(2); private val presX2 = FloatArray(2)
+    private val presY1 = FloatArray(2); private val presY2 = FloatArray(2)
+
+    // Linked envelope state for smooth stereo de-esser & expander
+    private var sibEnv = 0f
+    private var broadEnv = 0f
+    private var deEssGain = 1f
+    private var expEnv = 0f
+    private var expGain = 1f
+
+    fun configureMode(enabled: Boolean, gain: Float) {
+        dspEnabled = enabled
+        makeupGain = gain.coerceIn(0.5f, 1.6f)
+    }
+
+    override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
+        if (inputAudioFormat.encoding != C.ENCODING_PCM_16BIT ||
+            inputAudioFormat.channelCount !in 1..2 ||
+            inputAudioFormat.sampleRate <= 0
+        ) {
+            return AudioProcessor.AudioFormat.NOT_SUPPORTED
+        }
+        sampleRate = inputAudioFormat.sampleRate
+        channels = inputAudioFormat.channelCount
+        recomputeCoefficients(sampleRate)
+        resetState()
+        return inputAudioFormat
+    }
+
+    override fun onFlush() {
+        resetState()
+    }
+
+    override fun onReset() {
+        resetState()
+    }
+
+    override fun queueInput(inputBuffer: ByteBuffer) {
+        val remaining = inputBuffer.remaining()
+        if (remaining <= 0) return
+
+        val out = replaceOutputBuffer(remaining)
+        out.order(ByteOrder.LITTLE_ENDIAN)
+        inputBuffer.order(ByteOrder.LITTLE_ENDIAN)
+
+        val enabled = dspEnabled
+        val gain = makeupGain
+        if (!enabled && abs(gain - 1.0f) < 0.001f) {
+            out.put(inputBuffer)
+            out.flip()
+            return
+        }
+
+        val frameSize = channels * 2
+        val frames = remaining / frameSize
+        val startPos = inputBuffer.position()
+
+        for (i in 0 until frames) {
+            if (channels == 2) {
+                val idx = startPos + i * 4
+                var l = inputBuffer.getShort(idx) * INV_32768
+                var r = inputBuffer.getShort(idx + 2) * INV_32768
+                if (enabled) {
+                    l = processChannelFilters(0, l)
+                    r = processChannelFilters(1, r)
+                    // Anti-hall: gently tighten overly wide stereo reverb while keeping natural stereo image.
+                    val mid = (l + r) * 0.5f
+                    val side = (l - r) * 0.5f * SIDE_WIDTH_SCALE
+                    l = mid + side
+                    r = mid - side
+                    // Linked split-band dynamic de-esser to eliminate harsh "س/ش" sibilance peaks.
+                    val sibL = extractSibilance(0, l)
+                    val sibR = extractSibilance(1, r)
+                    val dGain = updateDeEsserGain(
+                        sibAbs = maxOf(abs(sibL), abs(sibR)),
+                        broadAbs = maxOf(abs(l), abs(r)),
+                    )
+                    l = (l - sibL) + sibL * dGain
+                    r = (r - sibR) + sibR * dGain
+                    // Gentle low-pass hiss roll-off above ~13.8 kHz.
+                    l = lowPass(0, l)
+                    r = lowPass(1, r)
+                    // Subtle noise-floor downward expander for quiet gaps.
+                    val eGain = updateExpanderGain(maxOf(abs(l), abs(r)))
+                    l *= eGain
+                    r *= eGain
+                }
+                l = softLimit(l * gain)
+                r = softLimit(r * gain)
+                out.putShort((l * 32767f).toInt().coerceIn(-32768, 32767).toShort())
+                out.putShort((r * 32767f).toInt().coerceIn(-32768, 32767).toShort())
+            } else {
+                val idx = startPos + i * 2
+                var s = inputBuffer.getShort(idx) * INV_32768
+                if (enabled) {
+                    s = processChannelFilters(0, s)
+                    val sib = extractSibilance(0, s)
+                    val dGain = updateDeEsserGain(abs(sib), abs(s))
+                    s = (s - sib) + sib * dGain
+                    s = lowPass(0, s)
+                    s *= updateExpanderGain(abs(s))
+                }
+                s = softLimit(s * gain)
+                out.putShort((s * 32767f).toInt().coerceIn(-32768, 32767).toShort())
+            }
+        }
+
+        val consumed = frames * frameSize
+        inputBuffer.position(startPos + consumed)
+        val leftover = remaining - consumed
+        repeat(leftover) { out.put(inputBuffer.get()) }
+        out.flip()
+    }
+
+    private fun processChannelFilters(ch: Int, x: Float): Float {
+        // 1) 75 Hz high-pass
+        val hp = hpAlpha * (hpPrevY[ch] + x - hpPrevX[ch])
+        hpPrevX[ch] = x
+        hpPrevY[ch] = hp
+        // 2) 290 Hz mud / hall-boxiness cut (-2.5 dB)
+        val mud = mudB0 * hp + mudB1 * mudX1[ch] + mudB2 * mudX2[ch] - mudA1 * mudY1[ch] - mudA2 * mudY2[ch]
+        mudX2[ch] = mudX1[ch]; mudX1[ch] = hp
+        mudY2[ch] = mudY1[ch]; mudY1[ch] = mud
+        // 3) 1.9 kHz gentle vocal clarity lift (+1.0 dB)
+        val pres = presB0 * mud + presB1 * presX1[ch] + presB2 * presX2[ch] - presA1 * presY1[ch] - presA2 * presY2[ch]
+        presX2[ch] = presX1[ch]; presX1[ch] = mud
+        presY2[ch] = presY1[ch]; presY1[ch] = pres
+        return pres
+    }
+
+    private fun extractSibilance(ch: Int, x: Float): Float {
+        val sib = sibAlpha * (sibPrevY[ch] + x - sibPrevX[ch])
+        sibPrevX[ch] = x
+        sibPrevY[ch] = sib
+        return sib
+    }
+
+    private fun lowPass(ch: Int, x: Float): Float {
+        val y = lpPrevY[ch] + lpAlpha * (x - lpPrevY[ch])
+        lpPrevY[ch] = y
+        return y
+    }
+
+    private fun updateDeEsserGain(sibAbs: Float, broadAbs: Float): Float {
+        sibEnv += (if (sibAbs > sibEnv) sibAtk else sibRel) * (sibAbs - sibEnv)
+        broadEnv += (if (broadAbs > broadEnv) broadAtk else broadRel) * (broadAbs - broadEnv)
+
+        // Trigger smoothly only when high-frequency sibilance stands out strongly over vocal body.
+        var target = 1.0f
+        if (sibEnv > SIB_FLOOR) {
+            val ratio = sibEnv / maxOf(broadEnv, 0.001f)
+            val excessRatio = (ratio - SIB_RATIO_THRESHOLD).coerceAtLeast(0f)
+            val excessLevel = ((sibEnv - SIB_FLOOR) / 0.16f).coerceIn(0f, 1f)
+            if (excessRatio > 0f) {
+                val reduction = (excessRatio * 1.45f * (0.45f + 0.55f * excessLevel)).coerceIn(0f, MAX_DEESS_REDUCTION)
+                target = 1.0f - reduction
+            }
+        }
+        deEssGain += (if (target < deEssGain) gainAtk else gainRel) * (target - deEssGain)
+        return deEssGain
+    }
+
+    private fun updateExpanderGain(level: Float): Float {
+        expEnv += (if (level > expEnv) expAtk else expRel) * (level - expEnv)
+        val target = if (expEnv >= NOISE_FLOOR) {
+            1.0f
+        } else {
+            val r = (expEnv / NOISE_FLOOR).coerceIn(0f, 1f)
+            MIN_EXPANDER_GAIN + (1.0f - MIN_EXPANDER_GAIN) * r * r
+        }
+        expGain += (if (target > expGain) expAtk else expRel) * (target - expGain)
+        return expGain
+    }
+
+    private fun softLimit(x: Float): Float {
+        val ax = abs(x)
+        if (ax <= LIMIT_KNEE) return x
+        val sign = if (x >= 0f) 1f else -1f
+        val over = (ax - LIMIT_KNEE) / (LIMIT_CEILING - LIMIT_KNEE)
+        return sign * (LIMIT_KNEE + (LIMIT_CEILING - LIMIT_KNEE) * tanh(over.toDouble()).toFloat())
+    }
+
+    private fun recomputeCoefficients(sr: Int) {
+        val fs = sr.toDouble().coerceAtLeast(8_000.0)
+        hpAlpha = exp(-2.0 * PI * 75.0 / fs).toFloat()
+        sibAlpha = exp(-2.0 * PI * 4_800.0 / fs).toFloat()
+        lpAlpha = (1.0 - exp(-2.0 * PI * minOf(13_800.0, fs * 0.44) / fs)).toFloat().coerceIn(0.05f, 1.0f)
+
+        sibAtk = timeCoeff(fs, 0.0012)
+        sibRel = timeCoeff(fs, 0.035)
+        broadAtk = timeCoeff(fs, 0.004)
+        broadRel = timeCoeff(fs, 0.085)
+        gainAtk = timeCoeff(fs, 0.0018)
+        gainRel = timeCoeff(fs, 0.045)
+        expAtk = timeCoeff(fs, 0.006)
+        expRel = timeCoeff(fs, 0.140)
+
+        // RBJ Audio EQ Cookbook peaking filters
+        val mud = rbjPeaking(fs, freq = 290.0, q = 1.0, gainDb = -2.5)
+        mudB0 = mud[0]; mudB1 = mud[1]; mudB2 = mud[2]; mudA1 = mud[3]; mudA2 = mud[4]
+
+        val pres = rbjPeaking(fs, freq = 1_900.0, q = 0.9, gainDb = 1.0)
+        presB0 = pres[0]; presB1 = pres[1]; presB2 = pres[2]; presA1 = pres[3]; presA2 = pres[4]
+    }
+
+    private fun rbjPeaking(fs: Double, freq: Double, q: Double, gainDb: Double): FloatArray {
+        val a = 10.0.pow(gainDb / 40.0)
+        val w0 = 2.0 * PI * freq.coerceIn(20.0, fs * 0.45) / fs
+        val alpha = sin(w0) / (2.0 * q)
+        val cosW0 = cos(w0)
+        val b0 = 1.0 + alpha * a
+        val b1 = -2.0 * cosW0
+        val b2 = 1.0 - alpha * a
+        val a0 = 1.0 + alpha / a
+        val a1 = -2.0 * cosW0
+        val a2 = 1.0 - alpha / a
+        return floatArrayOf(
+            (b0 / a0).toFloat(),
+            (b1 / a0).toFloat(),
+            (b2 / a0).toFloat(),
+            (a1 / a0).toFloat(),
+            (a2 / a0).toFloat(),
+        )
+    }
+
+    private fun timeCoeff(fs: Double, seconds: Double): Float =
+        (1.0 - exp(-1.0 / (fs * seconds).coerceAtLeast(1.0))).toFloat()
+
+    private fun resetState() {
+        hpPrevX.fill(0f); hpPrevY.fill(0f)
+        sibPrevX.fill(0f); sibPrevY.fill(0f)
+        lpPrevY.fill(0f)
+        mudX1.fill(0f); mudX2.fill(0f); mudY1.fill(0f); mudY2.fill(0f)
+        presX1.fill(0f); presX2.fill(0f); presY1.fill(0f); presY2.fill(0f)
+        sibEnv = 0f; broadEnv = 0f; deEssGain = 1f
+        expEnv = 0f; expGain = 1f
+    }
+
+    private companion object {
+        const val INV_32768 = 1f / 32768f
+        const val SIDE_WIDTH_SCALE = 0.72f
+        const val SIB_FLOOR = 0.042f
+        const val SIB_RATIO_THRESHOLD = 0.30f
+        const val MAX_DEESS_REDUCTION = 0.62f // up to ~ -8.4 dB on harsh sibilance peaks
+        const val NOISE_FLOOR = 0.0028f // ~ -51 dBFS
+        const val MIN_EXPANDER_GAIN = 0.25f // ~ -12 dB max attenuation during silence/hiss
+        const val LIMIT_KNEE = 0.80f
+        const val LIMIT_CEILING = 0.94f // -0.5 dBFS headroom prevents Bluetooth A2DP clipping
+    }
 }
 
 /** Downloads an M3U file following up to 5 HTTP/HTTPS redirects (including cross-protocol). */
@@ -1454,9 +1857,7 @@ internal fun parseM3uPlaylist(text: String): List<NexaChannel> {
             pendingGroup = attrs["group-title"].orEmpty().ifBlank { "عمومی" }
             pendingLogo = attrs["tvg-logo"]?.takeIf { it.startsWith("http") }
         } else if (!line.startsWith("#")) {
-            val isHttp = line.startsWith("http://", ignoreCase = true) || line.startsWith("https://", ignoreCase = true)
-            val isDash = line.contains(".mpd", ignoreCase = true)
-            if (isHttp && !isDash) {
+            if (line.startsWith("http://", ignoreCase = true) || line.startsWith("https://", ignoreCase = true)) {
                 val name = pendingName?.takeIf { it.isNotBlank() } ?: line.substringAfterLast('/').substringBefore('?').ifBlank { "Channel ${out.size + 1}" }
                 out.add(
                     NexaChannel(
