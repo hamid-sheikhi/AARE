@@ -283,7 +283,7 @@ class CarAppConnection(
             else -> SurfaceHolder.OTHER_OWNER
         }
         // The catalog's version, not a fresh read: this runs at every surface, and a stale one only restarts an updated app until the next scan.
-        val sizedOnce = TemplateQuirks.mapSizedOnce(info.packageName, info.versionCode) || (isNeshan && !navigating)
+        val sizedOnce = !isNeshan && TemplateQuirks.mapSizedOnce(info.packageName, info.versionCode)
         if (isNeshan) {
             DiagLog.add("car apps: Neshan surfaceAvailable ${width}x${height}@${dpi} (prev=${previous?.width}x${previous?.height}, holder=$holder, sizedOnce=$sizedOnce, nav=$navigating, envDp=${env.screenWidthDp}x${env.screenHeightDp})")
         }
@@ -315,8 +315,8 @@ class CarAppConnection(
         val now = surface ?: return
         val first = sessionSurfaceSize ?: return
         if (!resizeRestart(status, first, now.size())) return
-        if (isNeshan && navigating) {
-            DiagLog.add("car apps: Neshan resized while navigating; skipping session restart")
+        if (isNeshan) {
+            DiagLog.add("car apps: Neshan resized (${first.width}x${first.height} -> ${now.width}x${now.height}, nav=$navigating); skipping session restart")
             return
         }
         Log.i(TAG, "${info.packageName}: map surface now ${now.width}x${now.height}, was ${first.width}x${first.height}: restarting its session")
@@ -920,7 +920,7 @@ class CarAppConnection(
         /** How long a map surface waits for its app to let go of it before it goes anyway. */
         private const val SURFACE_RELEASE_WAIT_MS = 500L
         /** How long a new map size has to hold before an app that sizes its map once is restarted. */
-        private const val RESIZE_SETTLE_MS = 400L
+        private const val RESIZE_SETTLE_MS = 1_200L
         /** Microphone chunks queued for an app that reads slowly: about a second of 20 ms chunks. */
         private const val MIC_QUEUE_CHUNKS = 50
 
