@@ -30,11 +30,21 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.key.Key
@@ -111,6 +121,7 @@ import net.prototux.aare.ui.car.PhoneScreen
 import net.prototux.aare.ui.car.StandaloneAppScreen
 import net.prototux.aare.ui.car.backClosesPane
 import net.prototux.aare.ui.car.canOpenBeside
+import net.prototux.aare.ui.car.carClickable
 import net.prototux.aare.ui.car.leftAlone
 import net.prototux.aare.ui.car.messageApp
 import net.prototux.aare.ui.car.openInPanes
@@ -188,6 +199,9 @@ class CarRuntime(
     override var densityDpi by mutableIntStateOf(160)
     /** The car's screen takes touch (false for cars with only a knob or a touchpad), from its input service. */
     var touchscreen by mutableStateOf(true)
+    /** Explicit per-session passenger override for built-in video playback (VideosScreen, MediaVideoScreen, full-screen media). */
+    private var videoPassengerAllowed by mutableStateOf(false)
+    private val videoRestricted: Boolean get() = ui.drivingRestricted && !videoPassengerAllowed
     @Volatile override var carLocation: Location? = null
     @Volatile override var carHeading: Float? = null
     // From the setting at once: an app asking before the car's first sensor batch must get the right answer.
@@ -651,6 +665,7 @@ class CarRuntime(
 
     fun stop() {
         stopped = true
+        videoPassengerAllowed = false
         running.remove(this)
         phoneAssistant.disconnect()
         HomeHub.stop(this)
@@ -905,7 +920,7 @@ class CarRuntime(
             val state = Calls.state(context)
             if (state != last) { since = System.currentTimeMillis(); last = state }
             val name = CarNotificationListener.caller.value
-            val call = when (state) {
+            val call = if (PHONE_ID in settings.hiddenApps) null else when (state) {
                 TelephonyManager.CALL_STATE_RINGING -> CarCall(ringing = true, name = name ?: context.getString(R.string.phone_incoming_call), sinceMs = since)
                 TelephonyManager.CALL_STATE_OFFHOOK -> CarCall(ringing = false, name = name ?: context.getString(R.string.phone_call_fallback_name), sinceMs = since)
                 else -> null
@@ -1092,7 +1107,7 @@ class CarRuntime(
         override fun openVisualizer(app: CarAppEntry) {
             openApp(app)
             // Leaving it (a tap, Back, the knob) lands in the player.
-            media.enterFullScreen(ui.drivingRestricted)
+            media.enterFullScreen(videoRestricted)
         }
         override fun dismissNotice(notice: CarNotice) { ui.notices.remove(notice) }
         override fun answerCall() = Calls.answer(context)
@@ -1311,7 +1326,7 @@ class CarRuntime(
         // A phone app recording, a car app listening on the car's mic, or the assistant's bar up (car app, standalone, or phone session).
         val active = micVoice || ui.listening || ui.assistantAppId != null || ui.assistantStandalonePkg != null || ui.phoneAssistant != null
         LaunchedEffect(ui.screen, playing, active) {
-            if (afterVoice.shouldReopen(ui.screen, playing, active, android.os.SystemClock.uptimeMillis())) media.enterFullScreen(ui.drivingRestricted)
+            if (afterVoice.shouldReopen(ui.screen, playing, active, android.os.SystemClock.uptimeMillis())) media.enterFullScreen(videoRestricted)
         }
     }
 
@@ -1324,7 +1339,7 @@ class CarRuntime(
         LaunchedEffect(ui.screen) { if (ui.screen != openedOn) media.exitFullScreen() }
         val focus = remember { FocusRequester() }
         LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
-        media.FullScreen(ui.drivingRestricted, modifier.fillMaxSize()
+        media.FullScreen(videoRestricted, modifier.fillMaxSize()
             .focusRequester(focus)
             .onPreviewKeyEvent { e ->
                 when (e.key) {
@@ -1399,7 +1414,21 @@ class CarRuntime(
                         when (app.kind) {
                             CarAppKind.MEDIA -> {
                                 val m = mediaApps.firstOrNull { it.packageName == app.packageName }
-                                if (m != null) MediaVideoScreen(this, m, ui.drivingRestricted, mod)
+                                if (m != null) {
+                                    Box(mod) {
+                                        MediaVideoScreen(this@CarRuntime, m, videoRestricted, Modifier.fillMaxSize())
+                                        if (ui.drivingRestricted) {
+                                            PassengerVideoTogglePill(
+                                                driving = true,
+                                                unlocked = videoPassengerAllowed,
+                                                onToggle = { videoPassengerAllowed = !videoPassengerAllowed },
+                                                modifier = Modifier
+                                                    .align(Alignment.TopCenter)
+                                                    .padding(top = 6.dp),
+                                            )
+                                        }
+                                    }
+                                }
                             }
                             CarAppKind.MESSAGING -> MessagingScreen(app, ui.drivingRestricted, this, mod)
                             CarAppKind.PHONE_SCREEN -> MirrorScreen(this, ui.drivingRestricted, mod)
@@ -1415,7 +1444,19 @@ class CarRuntime(
                             CarAppKind.CAR_DATA -> CarDataScreen(mod)
                             CarAppKind.VIDEOS -> if (app.id == NEXA_TV_ID) {
                                 net.prototux.aare.ui.car.NexaTvScreen(ui.drivingRestricted, onClose = { actions.openLauncher() }, mod)
-                            } else VideosScreen(this, ui.drivingRestricted, settings, mod)
+                            } else {
+                                Box(mod) {
+                                    VideosScreen(this@CarRuntime, videoRestricted, settings, Modifier.fillMaxSize())
+                                    PassengerVideoTogglePill(
+                                        driving = ui.drivingRestricted,
+                                        unlocked = videoPassengerAllowed,
+                                        onToggle = { videoPassengerAllowed = !videoPassengerAllowed },
+                                        modifier = Modifier
+                                            .align(Alignment.TopCenter)
+                                            .padding(top = 6.dp),
+                                    )
+                                }
+                            }
                             CarAppKind.HOME -> HomeScreen(ui.home, actions, mod)
                             CarAppKind.OBD -> net.prototux.aare.ui.car.obd.ObdAppScreen(mod, ui.drivingRestricted, location = { carLocation })
                             CarAppKind.PHONE -> PhoneScreen(this, mod)
@@ -1530,4 +1571,38 @@ class CarRuntime(
 internal fun unseenAfterForget(sources: List<String?>, unseen: Int, source: String): Int {
     val newest = sources.take(unseen.coerceAtLeast(0))
     return (newest.size - newest.count { it == source }).coerceAtLeast(0)
+}
+
+@Composable
+private fun PassengerVideoTogglePill(
+    driving: Boolean,
+    unlocked: Boolean,
+    onToggle: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Text(
+        text = when {
+            unlocked -> "سرنشین ✓"
+            driving -> "قفل حرکت"
+            else -> "سرنشین"
+        },
+        fontSize = 11.sp,
+        color = when {
+            unlocked -> MaterialTheme.colorScheme.onTertiaryContainer
+            driving -> MaterialTheme.colorScheme.onErrorContainer
+            else -> MaterialTheme.colorScheme.onSurfaceVariant
+        },
+        maxLines = 1,
+        modifier = modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(
+                when {
+                    unlocked -> MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.92f)
+                    driving -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.92f)
+                    else -> MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.85f)
+                },
+            )
+            .carClickable(RoundedCornerShape(8.dp), onClick = onToggle)
+            .padding(horizontal = 10.dp, vertical = 5.dp),
+    )
 }
