@@ -247,9 +247,7 @@ internal fun NexaTvScreen(
     var videoAspect by remember { mutableFloatStateOf(16f / 9f) }
 
     val cleanProcessor = remember {
-        NexaCleanAudioProcessor().apply {
-            configureMode(enabled = audioMode.cleanDsp, gain = audioMode.gainLinear)
-        }
+        createCleanAudioProcessor(enabled = audioMode.cleanDsp, gain = audioMode.gainLinear)
     }
     val player = remember(context) { createNexaPlayer(context, cleanProcessor, preset) }
     val playerReleased = remember(player) { AtomicBoolean(false) }
@@ -1469,6 +1467,12 @@ private fun applyQualityPreset(player: ExoPlayer, preset: NexaPreset) {
 }
 
 @OptIn(UnstableApi::class)
+private fun createCleanAudioProcessor(enabled: Boolean, gain: Float): NexaCleanAudioProcessor =
+    NexaCleanAudioProcessor().apply {
+        configureMode(enabled = enabled, gain = gain)
+    }
+
+@OptIn(UnstableApi::class)
 private fun createNexaPlayer(
     context: Context,
     cleanProcessor: NexaCleanAudioProcessor,
@@ -1486,7 +1490,7 @@ private fun createNexaPlayer(
             enableFloatOutput: Boolean,
             enableAudioTrackPlaybackParams: Boolean,
         ): AudioSink = DefaultAudioSink.Builder(context)
-            .setAudioProcessors(arrayOf(cleanProcessor))
+            .setAudioProcessors(arrayOf<AudioProcessor>(cleanProcessor))
             // Keep 16-bit PCM so the pure-Kotlin clarity/de-esser processor always runs.
             .setEnableFloatOutput(false)
             .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
@@ -1574,17 +1578,13 @@ private class NexaCleanAudioProcessor : BaseAudioProcessor() {
             inputAudioFormat.channelCount !in 1..2 ||
             inputAudioFormat.sampleRate <= 0
         ) {
-            return AudioProcessor.AudioFormat.NOT_SUPPORTED
+            return AudioProcessor.AudioFormat.NOT_SET
         }
         sampleRate = inputAudioFormat.sampleRate
         channels = inputAudioFormat.channelCount
         recomputeCoefficients(sampleRate)
         resetState()
         return inputAudioFormat
-    }
-
-    override fun onFlush() {
-        resetState()
     }
 
     override fun onReset() {
