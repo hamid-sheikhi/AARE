@@ -37,6 +37,8 @@ class CarAudioOut(
      * for a while instead of cutting (see [onCongested]). Off for USB, prompts and AARE's player.
      */
     private val holdThroughStalls: Boolean = false,
+    /** Gentle DC/85Hz high-pass, smooth hiss gate, and headroom-safe 1.35x boost (media only). */
+    private val enhanceAudio: Boolean = false,
 ) {
     /** How a capture ended by itself. */
     enum class Ended {
@@ -155,9 +157,11 @@ class CarAudioOut(
             queued.addLast(buf.copyOf() to ts)
             while (queued.size > queueLimit) queued.removeFirst()
         }
+        val enhancer = if (enhanceAudio && !guidance) CleanMediaEnhancer(rate, channels) else null
         // The visualizer's copy of the music (see PcmTap): only what the car got, when it got it.
         if (!guidance) PcmTap.open(this, PcmTap.Format(rate, channels))
         fun send(b: ByteArray, ts: Long) {
+            enhancer?.process(b, 10, chunk)
             if (!channel.sendPcm(b, 10, chunk, ts)) return
             if (!guidance) PcmTap.ring?.write(b, 10, chunk, clock())
         }
@@ -351,5 +355,69 @@ class CarAudioOut(
             }
             return true
         }
+    }
+}
+
+/**
+ * Clean linear DSP for small head-unit speakers (e.g. TF790):
+ *  - 85 Hz 1st-order high-pass / DC blocker removes sub-bass mud and hum.
+ *  - Smooth silence-floor gate attenuates faint hiss during quiet pauses (no chopping).
+ *  - Headroom-safe adaptive linear gain (up to +2.6 dB / 1.35x) without waveshaping distortion.
+ */
+private class CleanMediaEnhancer(rate: Int, private val channels: Int) {
+    private val hpCoeff = (1.0 - (2.0 * Math.PI * 85.0 / rate.coerceAtLeast(8_000))).coerceIn(0.90, 0.999).toFloat()
+    private val prevX = FloatArray(channels)
+    private val prevY = FloatArray(channels)
+    private val filtered = FloatArray(channels)
+    private var gateEnv = 1f
+    private var gain = TARGET_GAIN
+
+    fun process(buf: ByteArray, offset: Int, length: Int) {
+        if (channels <= 0 || length < channels * 2) return
+        val stride = channels * 2
+        val end = offset + length - stride + 1
+        var i = offset
+        while (i < end) {
+            var peak = 0f
+            for (c in 0 until channels) {
+                val p = i + c * 2
+                val raw = ((buf[p].toInt() and 0xff) or (buf[p + 1].toInt() shl 8)).toShort().toFloat()
+                val y = hpCoeff * (prevY[c] + raw - prevX[c])
+                prevX[c] = raw
+                prevY[c] = y
+                filtered[c] = y
+                val a = abs(y)
+                if (a > peak) peak = a
+            }
+            gateEnv = when {
+                peak > GATE_OPEN -> minOf(1f, gateEnv + GATE_ATTACK)
+                peak < GATE_CLOSE -> maxOf(0f, gateEnv - GATE_RELEASE)
+                else -> gateEnv
+            }
+            if (peak * gain > CEILING && peak > 1f) {
+                gain = (CEILING / peak).coerceIn(MIN_GAIN, TARGET_GAIN)
+            } else {
+                gain += (TARGET_GAIN - gain) * GAIN_RELEASE
+            }
+            val scale = gain * gateEnv
+            for (c in 0 until channels) {
+                val p = i + c * 2
+                val out = (filtered[c] * scale).toInt().coerceIn(-32_767, 32_767)
+                buf[p] = (out and 0xff).toByte()
+                buf[p + 1] = ((out ushr 8) and 0xff).toByte()
+            }
+            i += stride
+        }
+    }
+
+    private companion object {
+        const val TARGET_GAIN = 1.35f
+        const val MIN_GAIN = 0.50f
+        const val CEILING = 30_000f
+        const val GAIN_RELEASE = 0.00005f
+        const val GATE_OPEN = 30f
+        const val GATE_CLOSE = 15f
+        const val GATE_ATTACK = 0.05f
+        const val GATE_RELEASE = 0.0005f
     }
 }
