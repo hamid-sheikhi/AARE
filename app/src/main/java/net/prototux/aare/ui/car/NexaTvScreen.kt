@@ -181,11 +181,9 @@ private enum class NexaAudioMode(
     val key: String,
     val label: String,
     val cleanDsp: Boolean,
-    val gainLinear: Float,
 ) {
-    CLEAN("clean", "شفاف", true, 1.0f),
-    CLEAN_BOOST("clean_boost", "شفاف+", true, 1.32f), // ~ +2.4 dB through soft limiter
-    ORIGINAL("original", "اصل", false, 1.0f),
+    CLEAN("clean", "شفاف", true),
+    ORIGINAL("original", "اصل", false),
 }
 
 private const val NEXA_PREFS = "aare_nexa_tv"
@@ -195,12 +193,15 @@ private const val KEY_FAVORITES = "favorites"
 private const val KEY_LAST_URL = "last_url"
 private const val KEY_RIGHT_MARGIN_MODE = "right_margin_mode"
 private const val KEY_AUDIO_MODE = "audio_mode"
+private const val KEY_VOLUME_PERCENT = "volume_percent"
 private const val KEY_CRASH_GUARD = "starting_url"
 private const val KEY_CACHE_PREFIX = "cache_"
 private const val FAVORITES_GROUP = "★ علاقه‌مندی"
 private const val ALL_GROUP = "همه"
 
 private val RIGHT_MARGINS_DP = intArrayOf(0, 104, 156)
+private val VOLUME_PERCENTS = intArrayOf(100, 150, 200, 250, 300)
+private const val DEFAULT_VOLUME_PERCENT = 150
 private const val NEXA_USER_AGENT = "Mozilla/5.0 (Linux; Android 9; AARE) AppleWebKit/537.36"
 
 private enum class NexaEditTarget { NONE, SEARCH, CUSTOM_URL }
@@ -226,6 +227,11 @@ internal fun NexaTvScreen(
     // Default "شفاف" (clean DSP: anti-hall M/S tightening + dynamic de-esser + mud cut + hiss roll-off + soft limiter).
     var audioModeKey by remember { mutableStateOf(prefs.getString(KEY_AUDIO_MODE, NexaAudioMode.CLEAN.key) ?: NexaAudioMode.CLEAN.key) }
     val audioMode = NexaAudioMode.entries.firstOrNull { it.key == audioModeKey } ?: NexaAudioMode.CLEAN
+    // VLC-style separate software volume boost (100%..300%) protected by soft-knee limiting.
+    var volumePercent by remember {
+        val saved = prefs.getInt(KEY_VOLUME_PERCENT, DEFAULT_VOLUME_PERCENT)
+        mutableIntStateOf(if (saved in VOLUME_PERCENTS) saved else DEFAULT_VOLUME_PERCENT)
+    }
     var passengerAllowed by remember { mutableStateOf(false) }
     val pausedForDriving = driving && !passengerAllowed
 
@@ -247,7 +253,7 @@ internal fun NexaTvScreen(
     var videoAspect by remember { mutableFloatStateOf(16f / 9f) }
 
     val cleanProcessor = remember {
-        createCleanAudioProcessor(enabled = audioMode.cleanDsp, gain = audioMode.gainLinear)
+        createCleanAudioProcessor(enabled = audioMode.cleanDsp, gain = volumePercent / 100f)
     }
     val player = remember(context) { createNexaPlayer(context, cleanProcessor, preset) }
     val playerReleased = remember(player) { AtomicBoolean(false) }
@@ -411,9 +417,10 @@ internal fun NexaTvScreen(
         }
     }
 
-    LaunchedEffect(audioModeKey) {
-        cleanProcessor.configureMode(enabled = audioMode.cleanDsp, gain = audioMode.gainLinear)
-        DiagLog.add("nexa-tv: audio mode=${audioMode.key} dsp=${audioMode.cleanDsp} gain=${audioMode.gainLinear}")
+    LaunchedEffect(audioModeKey, volumePercent) {
+        val gain = volumePercent / 100f
+        cleanProcessor.configureMode(enabled = audioMode.cleanDsp, gain = gain)
+        DiagLog.add("nexa-tv: audio mode=${audioMode.key} dsp=${audioMode.cleanDsp} volume=$volumePercent%")
     }
 
     LaunchedEffect(pausedForDriving) {
@@ -489,6 +496,25 @@ internal fun NexaTvScreen(
         savePref { putString(KEY_AUDIO_MODE, next.key) }
     }
 
+    fun setVolumeBoost(percent: Int) {
+        val clamped = if (percent in VOLUME_PERCENTS) percent else DEFAULT_VOLUME_PERCENT
+        volumePercent = clamped
+        if (muted) muted = false
+        savePref { putInt(KEY_VOLUME_PERCENT, clamped) }
+        controlsVisible = true
+    }
+
+    fun cycleVolumeBoost() {
+        val idx = VOLUME_PERCENTS.indexOf(volumePercent).coerceAtLeast(0)
+        setVolumeBoost(VOLUME_PERCENTS[(idx + 1) % VOLUME_PERCENTS.size])
+    }
+
+    fun stepVolumeBoost(delta: Int) {
+        val idx = VOLUME_PERCENTS.indexOf(volumePercent).coerceAtLeast(0)
+        val nextIdx = (idx + delta).coerceIn(0, VOLUME_PERCENTS.lastIndex)
+        setVolumeBoost(VOLUME_PERCENTS[nextIdx])
+    }
+
     BackHandler {
         when {
             editTarget != NexaEditTarget.NONE -> editTarget = NexaEditTarget.NONE
@@ -533,14 +559,17 @@ internal fun NexaTvScreen(
                     Spacer(Modifier.height(10.dp))
                     Text(
                         "پخش ویدئو در حال حرکت متوقف شده است",
-                        style = MaterialTheme.typography.titleMedium,
+                        fontSize = 18.sp,
+                        lineHeight = 24.sp,
+                        fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.onSurface,
                         textAlign = TextAlign.Center,
                     )
-                    Spacer(Modifier.height(4.dp))
+                    Spacer(Modifier.height(6.dp))
                     Text(
                         "فقط برای سرنشین کنار راننده — راننده نباید هنگام رانندگی به صفحه نگاه کند",
-                        style = MaterialTheme.typography.bodySmall,
+                        fontSize = 14.sp,
+                        lineHeight = 20.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         textAlign = TextAlign.Center,
                     )
@@ -550,12 +579,13 @@ internal fun NexaTvScreen(
                             .clip(RoundedCornerShape(10.dp))
                             .background(MaterialTheme.colorScheme.primary)
                             .carClickable(RoundedCornerShape(10.dp)) { passengerAllowed = true }
-                            .padding(horizontal = 18.dp, vertical = 10.dp),
+                            .padding(horizontal = 20.dp, vertical = 10.dp),
                     ) {
                         Text(
                             "ادامه پخش (حالت سرنشین)",
                             color = MaterialTheme.colorScheme.onPrimary,
-                            style = MaterialTheme.typography.labelLarge,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Medium,
                         )
                     }
                 }
@@ -595,7 +625,7 @@ internal fun NexaTvScreen(
                                 Text(
                                     activeChannel?.name ?: "Nexa TV",
                                     color = Color.White,
-                                    style = MaterialTheme.typography.titleMedium,
+                                    fontSize = 18.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
@@ -604,7 +634,7 @@ internal fun NexaTvScreen(
                                     Text(
                                         g,
                                         color = Color.White.copy(alpha = 0.72f),
-                                        style = MaterialTheme.typography.bodySmall,
+                                        fontSize = 14.sp,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
@@ -613,7 +643,7 @@ internal fun NexaTvScreen(
                             Text(
                                 if (rightMarginDp > 0) "◄ ${rightMarginDp}dp" else "► 0dp",
                                 color = Color.White.copy(alpha = 0.9f),
-                                fontSize = 13.sp,
+                                fontSize = 15.sp,
                                 fontWeight = FontWeight.Medium,
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(8.dp))
@@ -631,6 +661,7 @@ internal fun NexaTvScreen(
                             isFavorite = activeChannel?.url in favorites,
                             isPlaying = isPlaying,
                             muted = muted,
+                            volumePercent = volumePercent,
                             fullScreen = true,
                             onPrev = { stepChannel(-1) },
                             onTogglePlay = {
@@ -641,6 +672,8 @@ internal fun NexaTvScreen(
                             onNext = { stepChannel(1) },
                             onToggleFavorite = { activeChannel?.let(::toggleFavorite) },
                             onToggleMute = { muted = !muted },
+                            onVolumeStep = ::stepVolumeBoost,
+                            onVolumeCycle = ::cycleVolumeBoost,
                             onReload = { activeChannel?.let { playChannel(it, forceReload = true) } },
                             onToggleFullScreen = { fullScreen = false },
                         )
@@ -698,7 +731,7 @@ internal fun NexaTvScreen(
                             Row(
                                 Modifier
                                     .weight(1f)
-                                    .height(36.dp)
+                                    .height(40.dp)
                                     .clip(RoundedCornerShape(8.dp))
                                     .background(MaterialTheme.colorScheme.surfaceContainerHigh)
                                     .border(1.5.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(8.dp))
@@ -709,7 +742,7 @@ internal fun NexaTvScreen(
                                     if (isUrl) Icons.Rounded.Public else Icons.Rounded.Search,
                                     contentDescription = null,
                                     tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(16.dp),
+                                    modifier = Modifier.size(18.dp),
                                 )
                                 Spacer(Modifier.width(5.dp))
                                 Text(
@@ -720,7 +753,7 @@ internal fun NexaTvScreen(
                                     },
                                     color = if (activeText.isEmpty()) MaterialTheme.colorScheme.onSurfaceVariant
                                     else MaterialTheme.colorScheme.onSurface,
-                                    fontSize = 11.5.sp,
+                                    fontSize = 13.5.sp,
                                     maxLines = 1,
                                     overflow = TextOverflow.Clip,
                                     modifier = Modifier.weight(1f),
@@ -728,7 +761,7 @@ internal fun NexaTvScreen(
                                 if (activeText.isNotEmpty()) {
                                     Box(
                                         Modifier
-                                            .size(24.dp)
+                                            .size(26.dp)
                                             .clip(CircleShape)
                                             .carClickable(CircleShape) {
                                                 if (isUrl) urlDraft = "" else searchQuery = ""
@@ -739,14 +772,14 @@ internal fun NexaTvScreen(
                                             Icons.Rounded.Close,
                                             contentDescription = "پاک کردن",
                                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            modifier = Modifier.size(14.dp),
+                                            modifier = Modifier.size(15.dp),
                                         )
                                     }
                                 }
                             }
                             Box(
                                 Modifier
-                                    .height(36.dp)
+                                    .height(40.dp)
                                     .clip(RoundedCornerShape(8.dp))
                                     .background(MaterialTheme.colorScheme.primary)
                                     .carClickable(RoundedCornerShape(8.dp)) {
@@ -760,13 +793,14 @@ internal fun NexaTvScreen(
                                             editTarget = NexaEditTarget.NONE
                                         }
                                     }
-                                    .padding(horizontal = 9.dp),
+                                    .padding(horizontal = 10.dp),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Text(
                                     if (isUrl) "بارگذاری" else "تأیید (${filtered.size})",
                                     color = MaterialTheme.colorScheme.onPrimary,
-                                    fontSize = 10.sp,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
                                     maxLines = 1,
                                 )
                             }
@@ -776,14 +810,15 @@ internal fun NexaTvScreen(
                             Text(
                                 "لینک کامل فایل .m3u را وارد کنید و روی بارگذاری بزنید.",
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                fontSize = 10.sp,
+                                fontSize = 12.sp,
+                                lineHeight = 16.sp,
                                 modifier = Modifier.padding(4.dp),
                             )
                         } else if (filtered.isEmpty()) {
                             Text(
                                 "شبکه‌ای پیدا نشد",
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                fontSize = 11.5.sp,
+                                fontSize = 13.5.sp,
                                 modifier = Modifier.padding(8.dp),
                             )
                         } else {
@@ -804,13 +839,13 @@ internal fun NexaTvScreen(
                                                 editTarget = NexaEditTarget.NONE
                                                 playChannel(ch, forceReload = true)
                                             }
-                                            .padding(horizontal = 8.dp, vertical = 5.dp),
+                                            .padding(horizontal = 8.dp, vertical = 6.dp),
                                     ) {
                                         Text(
                                             ch.name,
                                             color = MaterialTheme.colorScheme.onSurface,
-                                            fontSize = 11.5.sp,
-                                            lineHeight = 14.5.sp,
+                                            fontSize = 13.5.sp,
+                                            lineHeight = 17.5.sp,
                                             fontWeight = FontWeight.Medium,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
@@ -818,8 +853,8 @@ internal fun NexaTvScreen(
                                         Text(
                                             if (ch.group.isNotBlank()) "${ch.group} • $hostLabel" else hostLabel,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            fontSize = 9.5.sp,
-                                            lineHeight = 12.sp,
+                                            fontSize = 11.5.sp,
+                                            lineHeight = 14.5.sp,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                         )
@@ -872,10 +907,10 @@ internal fun NexaTvScreen(
                     }
                 }
             } else Row(Modifier.weight(1f).fillMaxWidth()) {
-                // Left: compact narrow channel list (28%) so the video preview gets 72% width.
+                // Left: compact channel list (30%) for larger readable fonts while keeping 70% video preview.
                 Column(
                     Modifier
-                        .weight(0.28f)
+                        .weight(0.30f)
                         .fillMaxHeight()
                         .background(MaterialTheme.colorScheme.surfaceContainerLow),
                 ) {
@@ -883,7 +918,7 @@ internal fun NexaTvScreen(
                         Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 5.dp, vertical = 4.dp)
-                            .height(32.dp)
+                            .height(38.dp)
                             .clip(RoundedCornerShape(8.dp))
                             .background(MaterialTheme.colorScheme.surfaceContainerHigh)
                             .carClickable(RoundedCornerShape(8.dp)) { editTarget = NexaEditTarget.SEARCH }
@@ -894,14 +929,14 @@ internal fun NexaTvScreen(
                             Icons.Rounded.Search,
                             contentDescription = "جستجو",
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(15.dp),
+                            modifier = Modifier.size(17.dp),
                         )
                         Spacer(Modifier.width(5.dp))
                         Text(
                             if (searchQuery.isEmpty()) "جستجو..." else searchQuery,
                             color = if (searchQuery.isEmpty()) MaterialTheme.colorScheme.onSurfaceVariant
                             else MaterialTheme.colorScheme.onSurface,
-                            fontSize = 10.sp,
+                            fontSize = 12.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f),
@@ -909,7 +944,7 @@ internal fun NexaTvScreen(
                         if (searchQuery.isNotEmpty()) {
                             Box(
                                 Modifier
-                                    .size(22.dp)
+                                    .size(24.dp)
                                     .clip(CircleShape)
                                     .carClickable(CircleShape) { searchQuery = "" },
                                 contentAlignment = Alignment.Center,
@@ -918,7 +953,7 @@ internal fun NexaTvScreen(
                                     Icons.Rounded.Close,
                                     contentDescription = "پاک کردن",
                                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(13.dp),
+                                    modifier = Modifier.size(14.dp),
                                 )
                             }
                         }
@@ -941,11 +976,11 @@ internal fun NexaTvScreen(
                                         else MaterialTheme.colorScheme.surfaceContainerHigh,
                                     )
                                     .carClickable(RoundedCornerShape(6.dp)) { selectedGroup = g }
-                                    .padding(horizontal = 7.dp, vertical = 3.dp),
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
                             ) {
                                 Text(
                                     g,
-                                    fontSize = 9.sp,
+                                    fontSize = 11.sp,
                                     color = if (selected) MaterialTheme.colorScheme.onPrimary
                                     else MaterialTheme.colorScheme.onSurface,
                                     maxLines = 1,
@@ -966,7 +1001,8 @@ internal fun NexaTvScreen(
                             Text(
                                 loadError ?: "",
                                 color = MaterialTheme.colorScheme.error,
-                                fontSize = 10.sp,
+                                fontSize = 12.sp,
+                                lineHeight = 16.sp,
                                 textAlign = TextAlign.Center,
                             )
                             Spacer(Modifier.height(8.dp))
@@ -975,9 +1011,9 @@ internal fun NexaTvScreen(
                                     .clip(RoundedCornerShape(7.dp))
                                     .background(MaterialTheme.colorScheme.primaryContainer)
                                     .carClickable(RoundedCornerShape(7.dp)) { loadPlaylist(preset) }
-                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                    .padding(horizontal = 12.dp, vertical = 7.dp),
                             ) {
-                                Text("تلاش مجدد", fontSize = 10.sp, color = MaterialTheme.colorScheme.onPrimaryContainer)
+                                Text("تلاش مجدد", fontSize = 12.sp, color = MaterialTheme.colorScheme.onPrimaryContainer)
                             }
                         }
                         else -> LazyColumn(
@@ -1007,14 +1043,14 @@ internal fun NexaTvScreen(
                                             editTarget = NexaEditTarget.NONE
                                             playChannel(ch, forceReload = true)
                                         }
-                                        .padding(horizontal = 7.dp, vertical = 5.dp),
+                                        .padding(horizontal = 7.dp, vertical = 6.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     Column(Modifier.weight(1f)) {
                                         Text(
                                             ch.name,
-                                            fontSize = 11.5.sp,
-                                            lineHeight = 14.5.sp,
+                                            fontSize = 13.5.sp,
+                                            lineHeight = 17.5.sp,
                                             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                                             color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer
                                             else MaterialTheme.colorScheme.onSurface,
@@ -1024,8 +1060,8 @@ internal fun NexaTvScreen(
                                         if (ch.group.isNotBlank()) {
                                             Text(
                                                 ch.group,
-                                                fontSize = 9.5.sp,
-                                                lineHeight = 11.5.sp,
+                                                fontSize = 11.5.sp,
+                                                lineHeight = 14.5.sp,
                                                 color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.72f)
                                                 else MaterialTheme.colorScheme.onSurfaceVariant,
                                                 maxLines = 1,
@@ -1038,7 +1074,7 @@ internal fun NexaTvScreen(
                                         contentDescription = "علاقه‌مندی",
                                         tint = if (fav) Color(0xFFFFC107) else MaterialTheme.colorScheme.onSurfaceVariant,
                                         modifier = Modifier
-                                            .size(22.dp)
+                                            .size(24.dp)
                                             .clip(CircleShape)
                                             .carClickable(CircleShape) { toggleFavorite(ch) }
                                             .padding(3.dp),
@@ -1049,8 +1085,8 @@ internal fun NexaTvScreen(
                     }
                 }
 
-                // Right: enlarged live video preview (72%) + compact transport controls
-                Column(Modifier.weight(0.72f).fillMaxHeight().background(Color.Black)) {
+                // Right: live video preview (70%) + compact transport controls with VLC-style 300% boost
+                Column(Modifier.weight(0.70f).fillMaxHeight().background(Color.Black)) {
                     Box(
                         Modifier
                             .weight(1f)
@@ -1075,7 +1111,7 @@ internal fun NexaTvScreen(
                                 Text(
                                     "یک شبکه انتخاب کنید",
                                     color = Color.White.copy(alpha = 0.7f),
-                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontSize = 16.sp,
                                 )
                             }
                         } else {
@@ -1090,6 +1126,7 @@ internal fun NexaTvScreen(
                         isFavorite = activeChannel?.url in favorites,
                         isPlaying = isPlaying,
                         muted = muted,
+                        volumePercent = volumePercent,
                         fullScreen = false,
                         onPrev = { stepChannel(-1) },
                         onTogglePlay = {
@@ -1099,6 +1136,8 @@ internal fun NexaTvScreen(
                         onNext = { stepChannel(1) },
                         onToggleFavorite = { activeChannel?.let(::toggleFavorite) },
                         onToggleMute = { muted = !muted },
+                        onVolumeStep = ::stepVolumeBoost,
+                        onVolumeCycle = ::cycleVolumeBoost,
                         onReload = { activeChannel?.let { playChannel(it, forceReload = true) } },
                         onToggleFullScreen = {
                             fullScreen = true
@@ -1143,11 +1182,11 @@ private fun NexaTopBar(
         )
         Text(
             "Nexa TV",
-            style = MaterialTheme.typography.titleSmall,
+            fontSize = 16.sp,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
         )
-        // Horizontally scrollable pill strip so 13.sp labels + 360p/480p never wrap or clip on car screens.
+        // Horizontally scrollable pill strip so 15.sp labels + 360p/480p never wrap or clip on car screens.
         Box(
             Modifier.weight(1f),
             contentAlignment = Alignment.CenterEnd,
@@ -1167,11 +1206,11 @@ private fun NexaTopBar(
                                 else MaterialTheme.colorScheme.surfaceContainerHigh,
                             )
                             .carClickable(RoundedCornerShape(7.dp)) { onSelectPreset(p) }
-                            .padding(horizontal = 8.dp, vertical = 5.dp),
+                            .padding(horizontal = 7.dp, vertical = 4.dp),
                     ) {
                         Text(
                             p.label,
-                            fontSize = 13.sp,
+                            fontSize = 15.sp,
                             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                             color = if (selected) MaterialTheme.colorScheme.onPrimary
                             else MaterialTheme.colorScheme.onSurface,
@@ -1185,7 +1224,7 @@ private fun NexaTopBar(
                         driving -> "قفل حرکت"
                         else -> "سرنشین"
                     },
-                    fontSize = 13.sp,
+                    fontSize = 15.sp,
                     fontWeight = FontWeight.Medium,
                     maxLines = 1,
                     color = when {
@@ -1203,11 +1242,11 @@ private fun NexaTopBar(
                             },
                         )
                         .carClickable(RoundedCornerShape(7.dp), onClick = onTogglePassenger)
-                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                        .padding(horizontal = 7.dp, vertical = 4.dp),
                 )
                 Text(
                     audioMode.label,
-                    fontSize = 13.sp,
+                    fontSize = 15.sp,
                     fontWeight = FontWeight.Medium,
                     maxLines = 1,
                     color = if (audioMode.cleanDsp) MaterialTheme.colorScheme.onSecondaryContainer
@@ -1219,11 +1258,11 @@ private fun NexaTopBar(
                             else MaterialTheme.colorScheme.surfaceContainerHigh,
                         )
                         .carClickable(RoundedCornerShape(7.dp), onClick = onCycleAudioMode)
-                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                        .padding(horizontal = 7.dp, vertical = 4.dp),
                 )
                 Text(
                     if (rightMarginDp > 0) "◄ ${rightMarginDp}" else "► 0",
-                    fontSize = 13.sp,
+                    fontSize = 15.sp,
                     fontWeight = FontWeight.Medium,
                     maxLines = 1,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1231,7 +1270,7 @@ private fun NexaTopBar(
                         .clip(RoundedCornerShape(7.dp))
                         .background(MaterialTheme.colorScheme.surfaceContainerHigh)
                         .carClickable(RoundedCornerShape(7.dp), onClick = onCycleMargin)
-                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                        .padding(horizontal = 7.dp, vertical = 4.dp),
                 )
             }
         }
@@ -1249,28 +1288,48 @@ private fun NexaTransportBar(
     isFavorite: Boolean,
     isPlaying: Boolean,
     muted: Boolean,
+    volumePercent: Int,
     fullScreen: Boolean,
     onPrev: () -> Unit,
     onTogglePlay: () -> Unit,
     onNext: () -> Unit,
     onToggleFavorite: () -> Unit,
     onToggleMute: () -> Unit,
+    onVolumeStep: (Int) -> Unit,
+    onVolumeCycle: () -> Unit,
     onReload: () -> Unit,
     onToggleFullScreen: () -> Unit,
 ) {
-    val btnSize = if (fullScreen) 38.dp else 32.dp
+    val btnSize = if (fullScreen) 40.dp else 32.dp
+    val boostBg = when {
+        muted -> if (fullScreen) Color.White.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surfaceContainerHigh
+        volumePercent >= 250 -> Color(0xFFE65100)
+        volumePercent > 100 -> MaterialTheme.colorScheme.tertiaryContainer
+        fullScreen -> Color.White.copy(alpha = 0.18f)
+        else -> MaterialTheme.colorScheme.surfaceContainerHigh
+    }
+    val boostFg = when {
+        muted -> if (fullScreen) Color.White.copy(alpha = 0.6f) else MaterialTheme.colorScheme.onSurfaceVariant
+        volumePercent >= 250 -> Color.White
+        volumePercent > 100 -> MaterialTheme.colorScheme.onTertiaryContainer
+        fullScreen -> Color.White
+        else -> MaterialTheme.colorScheme.onSurface
+    }
+    val canDecrease = volumePercent > VOLUME_PERCENTS.first()
+    val canIncrease = volumePercent < VOLUME_PERCENTS.last()
+
     Row(
         Modifier
             .fillMaxWidth()
             .background(if (fullScreen) Color.Black.copy(alpha = 0.72f) else MaterialTheme.colorScheme.surfaceContainer)
-            .padding(horizontal = 8.dp, vertical = if (fullScreen) 6.dp else 3.dp),
+            .padding(horizontal = 8.dp, vertical = if (fullScreen) 6.dp else 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(5.dp),
     ) {
         if (!fullScreen) {
             Text(
                 channel?.name ?: "—",
-                fontSize = 12.5.sp,
+                fontSize = 14.5.sp,
                 fontWeight = FontWeight.Medium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -1304,6 +1363,54 @@ private fun NexaTransportBar(
             size = btnSize,
             onClick = onToggleMute,
         )
+        // VLC-style separate volume boost control (100% -> 300%) with soft limiter protection
+        Row(
+            Modifier
+                .clip(RoundedCornerShape(9.dp))
+                .background(boostBg),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                Modifier
+                    .size(if (fullScreen) 32.dp else 26.dp)
+                    .carClickable(RoundedCornerShape(topStart = 9.dp, bottomStart = 9.dp)) {
+                        if (canDecrease) onVolumeStep(-1)
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    "−",
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = if (canDecrease) boostFg else boostFg.copy(alpha = 0.35f),
+                )
+            }
+            Text(
+                "${volumePercent}%",
+                fontSize = if (fullScreen) 15.sp else 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = boostFg,
+                maxLines = 1,
+                modifier = Modifier
+                    .carClickable(RectangleShape, onClick = onVolumeCycle)
+                    .padding(horizontal = 4.dp, vertical = 4.dp),
+            )
+            Box(
+                Modifier
+                    .size(if (fullScreen) 32.dp else 26.dp)
+                    .carClickable(RoundedCornerShape(topEnd = 9.dp, bottomEnd = 9.dp)) {
+                        if (canIncrease) onVolumeStep(1)
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    "+",
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = if (canIncrease) boostFg else boostFg.copy(alpha = 0.35f),
+                )
+            }
+        }
         NexaCircleButton(Icons.Rounded.Refresh, "اتصال مجدد", onDark = fullScreen, size = btnSize, onClick = onReload)
         NexaCircleButton(
             if (fullScreen) Icons.Rounded.FullscreenExit else Icons.Rounded.Fullscreen,
@@ -1411,7 +1518,8 @@ private fun NexaStatusOverlay(
             Text(
                 channel?.name ?: "",
                 color = Color.White,
-                style = MaterialTheme.typography.titleSmall,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -1419,7 +1527,8 @@ private fun NexaStatusOverlay(
             Text(
                 streamError,
                 color = Color(0xFFFFB4AB),
-                style = MaterialTheme.typography.bodySmall,
+                fontSize = 14.sp,
+                lineHeight = 19.sp,
                 textAlign = TextAlign.Center,
             )
             Spacer(Modifier.height(10.dp))
@@ -1428,9 +1537,9 @@ private fun NexaStatusOverlay(
                     .clip(RoundedCornerShape(8.dp))
                     .background(MaterialTheme.colorScheme.primary)
                     .carClickable(RoundedCornerShape(8.dp), onClick = onRetry)
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                    .padding(horizontal = 18.dp, vertical = 9.dp),
             ) {
-                Text("تلاش مجدد", color = MaterialTheme.colorScheme.onPrimary, style = MaterialTheme.typography.labelLarge)
+                Text("تلاش مجدد", color = MaterialTheme.colorScheme.onPrimary, fontSize = 16.sp, fontWeight = FontWeight.Medium)
             }
         }
         isBuffering -> Box(
@@ -1570,7 +1679,8 @@ private class NexaCleanAudioProcessor : BaseAudioProcessor() {
 
     fun configureMode(enabled: Boolean, gain: Float) {
         dspEnabled = enabled
-        makeupGain = gain.coerceIn(0.5f, 1.6f)
+        // Allow VLC-style software boost up to 300% (3.0x); soft limiter protects output from clipping.
+        makeupGain = gain.coerceIn(0.5f, 3.2f)
     }
 
     override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
@@ -1800,7 +1910,7 @@ private class NexaCleanAudioProcessor : BaseAudioProcessor() {
         const val MAX_DEESS_REDUCTION = 0.62f // up to ~ -8.4 dB on harsh sibilance peaks
         const val NOISE_FLOOR = 0.0028f // ~ -51 dBFS
         const val MIN_EXPANDER_GAIN = 0.25f // ~ -12 dB max attenuation during silence/hiss
-        const val LIMIT_KNEE = 0.80f
+        const val LIMIT_KNEE = 0.72f
         const val LIMIT_CEILING = 0.94f // -0.5 dBFS headroom prevents Bluetooth A2DP clipping
     }
 }
